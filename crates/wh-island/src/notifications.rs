@@ -25,7 +25,8 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
-    ShowWindow, SW_HIDE,
+    SetWindowPos, ShowWindow, ShowWindowAsync, HWND_BOTTOM, SWP_HIDEWINDOW, SWP_NOACTIVATE,
+    SWP_NOSIZE, SW_HIDE,
 };
 
 use crate::state::{now_ms, SharedIslandState};
@@ -155,13 +156,14 @@ fn run_notifications_loop(state: &SharedIslandState, stop_flag: &Arc<AtomicBool>
             .unwrap_or((true, true));
 
         if enabled {
-            // Fast 250ms poll: capture & optionally replace native ShellExperienceHost toast popups.
+            // Ultra-fast 80ms poll: capture & immediately suppress native ShellExperienceHost/ShellHost
+            // toast popups BEFORE their bottom-right slide-in animation becomes visible!
             if let Some(ref uia_client) = uia {
                 poll_shell_toast_windows(state, uia_client, replace_win_toasts, &mut dedup);
             }
 
-            // Slower ~1.25s poll: WinRT UserNotificationListener + Windhawk Rust log/sync watchers.
-            if tick % 5 == 0 {
+            // Slower ~1.2s poll: WinRT UserNotificationListener + Windhawk Rust log/sync watchers.
+            if tick % 15 == 0 {
                 if let Some(ref l) = listener {
                     poll_winrt_notifications(state, l, &mut seen_ids, &mut seeded_existing, &mut dedup);
                 }
@@ -176,13 +178,56 @@ fn run_notifications_loop(state: &SharedIslandState, stop_flag: &Arc<AtomicBool>
         }
 
         tick = tick.wrapping_add(1);
-        thread::sleep(Duration::from_millis(250));
+        thread::sleep(Duration::from_millis(80));
     }
 }
 
-/// Scans visible top-level windows for Windows 10/11 `ShellExperienceHost.exe` toast popups
-/// (`Windows.UI.Core.CoreWindow` titled "New notification" / "Thông báo mới"), extracts text
-/// via UIA, pushes into `IslandSnapshot`, and hides the native popup when replacement is enabled.
+fn semantic_notification_accent(app: &str, title: &str, body: &str) -> [u8; 3] {
+    let hay = format!("{} {} {}", app, title, body).to_ascii_lowercase();
+    if hay.contains("energy saver")
+        || hay.contains("low battery")
+        || hay.contains("tiết kiệm pin")
+        || hay.contains("warning")
+        || hay.contains("cảnh báo")
+    {
+        [245, 158, 11] // Warm Amber
+    } else if hay.contains("charging")
+        || hay.contains("đang sạc")
+        || hay.contains("power")
+        || hay.contains("battery")
+        || hay.contains("adshield")
+    {
+        [52, 211, 153] // Crisp Emerald
+    } else if hay.contains("error") || hay.contains("failed") || hay.contains("threat") {
+        [251, 113, 133] // Rose Red
+    } else if hay.contains("spotify") || hay.contains("youtube") || hay.contains("music") {
+        [168, 85, 247] // Vibrant Violet
+    } else {
+        [56, 189, 248] // Clean Apple Sky Blue
+    }
+}
+
+fn suppress_native_toast_hwnd(hwnd: HWND) {
+    unsafe {
+        // Move completely off-screen + hide + async hide so Windows 11 ShellExperienceHost
+        // cannot flash or re-show the bottom-right toast popup!
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_BOTTOM,
+            -32000,
+            -32000,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOACTIVATE | SWP_HIDEWINDOW,
+        );
+        let _ = ShowWindowAsync(hwnd, SW_HIDE);
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+}
+
+/// Scans visible top-level windows for Windows 10/11 `ShellExperienceHost.exe` / `ShellHost.exe`
+/// toast popups (`Windows.UI.Core.CoreWindow` titled "New notification" / "Thông báo mới"),
+/// extracts text via UIA, pushes into `IslandSnapshot`, and immediately suppresses the native popup.
 fn poll_shell_toast_windows(
     state: &SharedIslandState,
     uia: &IUIAutomation,
@@ -193,6 +238,7 @@ fn poll_shell_toast_windows(
     for hwnd in toast_hwnds {
         if let Some((app, title, body)) = extract_uia_toast_text(uia, hwnd) {
             if dedup.should_accept(&app, &title, &body, now_ms()) {
+                let accent = semantic_notification_accent(&app, &title, &body);
                 if let Ok(mut snap) = state.write() {
                     snap.push_notification(
                         app,
@@ -202,16 +248,16 @@ fn poll_shell_toast_windows(
                             title
                         },
                         body,
-                        [255, 107, 157],
+                        accent,
                         TOAST_TTL_MS,
                     );
                 }
             }
-            if replace_win_toasts {
-                unsafe {
-                    let _ = ShowWindow(hwnd, SW_HIDE);
-                }
-            }
+        }
+        // Always suppress the native popup window when replacement is enabled (even if UIA
+        // already captured it on an earlier tick or is still inflating its visual tree).
+        if replace_win_toasts {
+            suppress_native_toast_hwnd(hwnd);
         }
     }
 }
@@ -254,7 +300,9 @@ fn find_visible_windows_toast_hwnds() -> Vec<HWND> {
             return BOOL(1);
         }
         if let Some(exe) = query_process_exe_name(pid) {
-            if exe.eq_ignore_ascii_case("shellexperiencehost.exe") {
+            if exe.eq_ignore_ascii_case("shellexperiencehost.exe")
+                || exe.eq_ignore_ascii_case("shellhost.exe")
+            {
                 let list = &mut *(lparam.0 as *mut Vec<HWND>);
                 list.push(hwnd);
             }
@@ -409,8 +457,9 @@ fn poll_winrt_notifications(
             continue;
         }
 
+        let accent = semantic_notification_accent(&app_name, &final_title, &body);
         if let Ok(mut snap) = state.write() {
-            snap.push_notification(app_name, final_title, body, [96, 165, 250], TOAST_TTL_MS);
+            snap.push_notification(app_name, final_title, body, accent, TOAST_TTL_MS);
         }
     }
 

@@ -865,49 +865,148 @@ impl IslandRenderer {
         let Some(toast) = &state.snapshot.active_toast else {
             return;
         };
+        let style = IslandStyle::from_str(&state.snapshot.settings.style_theme);
+        let is_light = style.is_light();
         let acc = toast.accent_color;
         let cy = pill.y + pill.h * 0.5 - 2.0;
 
-        // Left glowing app icon badge (44x44)
-        fill_rrect_solid(
+        // Soft Apple iOS 17 / Liquid Glass ambient glow behind notification icon
+        draw_radial_ambient_glow(
             self.pixmap.data_mut(),
-            pill.x + 18.0,
-            cy - 22.0,
-            44.0,
-            44.0,
-            13.0,
-            [acc[0], acc[1], acc[2], a(58)],
+            pill.x + 42.0,
+            cy,
+            72.0,
+            acc,
+            if is_light { 0.16 * alpha } else { 0.24 * alpha },
+            Some(pill),
+        );
+
+        // Left Liquid-Glass squircle app icon badge (48x48, r=16)
+        let ix = pill.x + 18.0;
+        let iy = cy - 24.0;
+        draw_card_box(
+            self.pixmap.data_mut(),
+            ix,
+            iy,
+            48.0,
+            48.0,
+            16.0,
+            [acc[0], acc[1], acc[2], a(if is_light { 42 } else { 52 })],
+            [acc[0], acc[1], acc[2], a(155)],
             None,
         );
-        draw_star4(
-            &mut self.pixmap,
-            pill.x + 40.0,
-            cy,
-            9.5,
-            [acc[0], acc[1], acc[2], a(255)],
-        );
 
-        let tx = pill.x + 74.0;
+        // Context-aware vector icon (Battery/Power, AdShield, Media, or App Initials/Bell)
+        let hay = format!("{} {} {}", toast.app_name, toast.title, toast.body).to_ascii_lowercase();
+        let icx = ix + 24.0;
+        let icy = iy + 24.0;
+        if hay.contains("power")
+            || hay.contains("battery")
+            || hay.contains("energy")
+            || hay.contains("sạc")
+            || hay.contains("pin")
+        {
+            // Crisp Apple Battery glyph
+            draw_card_box(
+                self.pixmap.data_mut(),
+                icx - 12.0,
+                icy - 7.0,
+                22.0,
+                14.0,
+                4.0,
+                [acc[0], acc[1], acc[2], a(40)],
+                [acc[0], acc[1], acc[2], a(255)],
+                None,
+            );
+            // Battery terminal cap
+            fill_rrect_solid(
+                self.pixmap.data_mut(),
+                icx + 11.0,
+                icy - 3.0,
+                2.8,
+                6.0,
+                1.4,
+                [acc[0], acc[1], acc[2], a(235)],
+                None,
+            );
+            // Inner charge fill
+            let fill_w = if hay.contains("energy") || hay.contains("low") {
+                9.0
+            } else {
+                15.0
+            };
+            fill_rrect_solid(
+                self.pixmap.data_mut(),
+                icx - 9.0,
+                icy - 4.0,
+                fill_w,
+                8.0,
+                2.0,
+                [acc[0], acc[1], acc[2], a(250)],
+                None,
+            );
+        } else if hay.contains("spotify") || hay.contains("youtube") || hay.contains("music") {
+            // Crisp 3-bar audio waveform glyph
+            for (dx, bh) in [(-6.5_f32, 10.0_f32), (0.0, 18.0), (6.5, 12.0)] {
+                fill_rrect_solid(
+                    self.pixmap.data_mut(),
+                    icx + dx - 2.0,
+                    icy - bh * 0.5,
+                    4.0,
+                    bh,
+                    2.0,
+                    [acc[0], acc[1], acc[2], a(255)],
+                    None,
+                );
+            }
+        } else {
+            // Crisp rounded app monogram badge (2 letters from app_name)
+            let mono: String = toast
+                .app_name
+                .split_whitespace()
+                .filter_map(|w| w.chars().next())
+                .take(2)
+                .collect::<String>()
+                .to_ascii_uppercase();
+            let glyph = if mono.is_empty() {
+                "!".to_string()
+            } else {
+                mono
+            };
+            let gw = self.measure_text(&glyph, 16.5, true);
+            self.draw_text_sharp(
+                &glyph,
+                icx - gw * 0.5,
+                icy + 6.0,
+                16.5,
+                true,
+                [acc[0], acc[1], acc[2], a(255)],
+                None,
+            );
+        }
+
+        let tx = pill.x + 78.0;
         let max_w = (pill.w - 134.0).max(120.0);
 
-        // App pill badge + 18px Semibold title on top row
-        let app_tag = self.truncate_text(&toast.app_name, 12.0, true, 120.0);
-        let app_w = self.measure_text(&app_tag, 12.0, true) + 16.0;
-        fill_rrect_solid(
+        // Top row: refined translucent App pill + crisp Semibold title
+        let app_tag = self.truncate_text(&toast.app_name, 11.5, true, 124.0);
+        let app_w = self.measure_text(&app_tag, 11.5, true) + 16.0;
+        draw_card_box(
             self.pixmap.data_mut(),
             tx,
-            pill.y + 12.0,
+            pill.y + 13.0,
             app_w,
             20.0,
             10.0,
-            [acc[0], acc[1], acc[2], a(52)],
+            [acc[0], acc[1], acc[2], a(if is_light { 34 } else { 42 })],
+            [acc[0], acc[1], acc[2], a(110)],
             None,
         );
         self.draw_text_sharp(
             &app_tag,
             tx + 8.0,
-            pill.y + 26.0,
-            12.0,
+            pill.y + 26.5,
+            11.5,
             true,
             [acc[0], acc[1], acc[2], a(255)],
             None,
@@ -915,99 +1014,127 @@ impl IslandRenderer {
 
         let title_x = tx + app_w + 10.0;
         let title_max = (max_w - app_w - 10.0).max(80.0);
-        let title = self.truncate_text(&toast.title, 18.0, true, title_max);
+        let title = self.truncate_text(&toast.title, 17.0, true, title_max);
         self.draw_text_sharp(
             &title,
             title_x,
             pill.y + 28.5,
-            18.0,
+            17.0,
             true,
-            [248, 250, 252, a(255)],
+            if is_light {
+                [15, 23, 42, a(255)]
+            } else {
+                [250, 252, 255, a(255)]
+            },
             None,
         );
 
-        // 2 cleanly wrapped lines of 15px notification body
+        // 2 cleanly wrapped lines of body copy
         if !toast.body.is_empty() {
-            let (line1, line2) = self.wrap_two_lines(&toast.body, 15.0, false, max_w);
+            let (line1, line2) = self.wrap_two_lines(&toast.body, 14.0, false, max_w);
             self.draw_text_sharp(
                 &line1,
                 tx,
                 pill.y + 52.0,
-                15.0,
+                14.0,
                 false,
-                [202, 212, 234, a(245)],
+                if is_light {
+                    [51, 65, 85, a(245)]
+                } else {
+                    [198, 208, 228, a(245)]
+                },
                 None,
             );
             if !line2.is_empty() {
                 self.draw_text_sharp(
                     &line2,
                     tx,
-                    pill.y + 71.0,
-                    15.0,
+                    pill.y + 70.0,
+                    14.0,
                     false,
-                    [172, 184, 212, a(230)],
+                    if is_light {
+                        [100, 116, 139, a(235)]
+                    } else {
+                        [162, 174, 200, a(230)]
+                    },
                     None,
                 );
             }
         }
 
-        // Right '×' dismiss button (30x30)
-        let dx = pill.x + pill.w - 46.0;
-        let dy = pill.y + 14.0;
+        // Right '×' frosted circular dismiss button (28x28)
+        let dx = pill.x + pill.w - 44.0;
+        let dy = pill.y + 15.0;
         let dis_hov = state.hovered_action == Some(HitAction::DismissToast);
-        fill_rrect_solid(
+        draw_card_box(
             self.pixmap.data_mut(),
             dx,
             dy,
-            30.0,
-            30.0,
-            15.0,
+            28.0,
+            28.0,
+            14.0,
             if dis_hov {
-                [72, 82, 124, a(245)]
+                [72, 82, 124, a(240)]
+            } else if is_light {
+                [203, 213, 225, a(210)]
             } else {
-                [30, 36, 62, a(220)]
+                [32, 38, 58, a(210)]
             },
+            [255, 255, 255, a(45)],
             None,
         );
         self.draw_text_sharp(
             "×",
-            dx + 9.5,
-            dy + 21.0,
-            18.0,
+            dx + 8.5,
+            dy + 20.0,
+            17.5,
             true,
-            [226, 232, 240, a(250)],
+            if is_light {
+                [30, 41, 59, a(250)]
+            } else {
+                [226, 232, 240, a(250)]
+            },
             None,
         );
 
-        // Smooth animated countdown progress bar along bottom edge
+        // Sleek inset countdown progress bar tinted with notification's semantic accent
         let total_ms = state.snapshot.toast_duration_ms.max(1500) as f32;
         let rem_ms = (toast.expires_at_ms - now_ms()).max(0) as f32;
         let frac = (rem_ms / total_ms).clamp(0.0, 1.0);
-        let bar_x = pill.x + 28.0;
-        let bar_y = pill.y + pill.h - 8.0;
-        let bar_w = pill.w - 56.0;
+        let bar_x = pill.x + 42.0;
+        let bar_y = pill.y + pill.h - 9.0;
+        let bar_w = (pill.w - 84.0).max(40.0);
         fill_rrect_solid(
             self.pixmap.data_mut(),
             bar_x,
             bar_y,
             bar_w,
-            3.5,
-            1.75,
-            [28, 34, 58, a(200)],
+            2.6,
+            1.3,
+            if is_light {
+                [203, 213, 225, a(160)]
+            } else {
+                [255, 255, 255, a(26)]
+            },
             None,
         );
         if frac > 0.01 {
+            let acc_hi = [
+                acc[0].saturating_add(48),
+                acc[1].saturating_add(48),
+                acc[2].saturating_add(48),
+            ];
             fill_rrect_hgrad3(
                 self.pixmap.data_mut(),
                 bar_x,
                 bar_y,
                 (bar_w * frac).max(4.0),
-                3.5,
-                1.75,
-                SAKURA_PINK,
-                STARLIGHT_VIOLET,
-                SKY_CYAN,
-                a(240),
+                2.6,
+                1.3,
+                acc,
+                acc_hi,
+                acc,
+                a(245),
                 None,
             );
         }
