@@ -316,7 +316,7 @@ fn handle_unix_action(
         HitAction::MediaPlayPause => send_unix_media_cmd("play-pause"),
         HitAction::MediaNext => send_unix_media_cmd("next"),
         HitAction::MediaPrev => send_unix_media_cmd("previous"),
-        HitAction::PomodoroToggle => pomodoro.toggle(),
+        HitAction::PomodoroToggle => pomodoro.toggle(Instant::now()),
         HitAction::PomodoroReset => pomodoro.reset(),
         HitAction::PomodoroSwitchPhase => pomodoro.switch_phase(),
         HitAction::ClearNotifications => {
