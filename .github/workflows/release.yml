@@ -172,7 +172,9 @@ jobs:
           EOF
 
           dpkg-deb --build deb windhawk-rust_0.1.0_amd64.deb
-          tar -czf WindhawkRust-linux-x64.tar.gz -C target/release winhawk-rust windhawk-rust-island -C ../../assets icon.png
+          mkdir -p dist-linux
+          cp target/release/winhawk-rust target/release/windhawk-rust-island assets/icon.png dist-linux/
+          tar -czf WindhawkRust-linux-x64.tar.gz -C dist-linux .
 
       - name: Upload Linux artifacts
         uses: actions/upload-artifact@v4

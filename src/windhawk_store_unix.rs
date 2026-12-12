@@ -203,16 +203,18 @@ pub fn discover_standalone_paths() -> WindhawkPaths {
         mode: RuntimeMode::Standalone,
         install_dir: base.clone(),
         app_data_dir: base.clone(),
+        compiler_path: base.join("Compiler"),
+        compiler_exe: find_standalone_clang(),
+        include_dir: base.join("Include"),
+        engine_path: base.join("Engine"),
         mods_source_dir: base.join("ModsSource"),
         engine_mods_dir: base.join("Engine").join("Mods"),
-        compiler_clang: find_standalone_clang(),
-        include_dir: base.join("Include"),
-        engine_dll: base.join("Engine").join("windhawk"),
-        engine_lib: base.join("Engine").join("windhawk"),
         daemon_exe: find_daemon_exe(),
         daemon_state_path: base.join("Engine").join("daemon_state.json"),
         engine_log_path: base.join("Engine").join("engine.log"),
         registry_root: STANDALONE_REGISTRY_ROOT.to_string(),
+        portable: false,
+        app_version: "0.2.0".to_string(),
     }
 }
 
@@ -279,7 +281,7 @@ pub fn list_installed_mods(paths: &WindhawkPaths) -> Result<Vec<InstalledMod>> {
                 rec.version.clone()
             },
             latest_version: None,
-            architecture: vec![std::env::consts::ARCH.to_string()],
+            architecture: std::env::consts::ARCH.to_string(),
             include: metadata.include.clone(),
             exclude: metadata.exclude.clone(),
             custom_include: rec.custom_include.clone(),
@@ -498,11 +500,14 @@ pub fn install_or_update_mod(
     save_store(paths, &store)?;
     Ok(CompileResult {
         success: true,
+        mod_id: mod_id.to_string(),
+        architectures: vec![std::env::consts::ARCH.to_string()],
+        output_files: vec![path],
+        command_lines: vec!["unix-store".to_string()],
         stdout: "Saved cross-platform mod definition cleanly.".to_string(),
         stderr: String::new(),
-        output_files: vec![path],
         duration_ms: 1,
-        command_line: "unix-store".to_string(),
+        dry_run: false,
     })
 }
 

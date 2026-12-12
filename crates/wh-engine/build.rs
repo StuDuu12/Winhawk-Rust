@@ -44,45 +44,53 @@ fn main() {
 
     println!("cargo:rerun-if-changed={}", def_path.display());
 
+    let is_msvc = env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
+
     // Ensure the cdylib exports match windhawk.def exactly.
-    println!("cargo:rustc-cdylib-link-arg={}", def_path.display());
-
-    // Generate COFF x86-64 import library `windhawk.lib` for compiling C++ Windhawk mods.
-    let dlltool = find_dlltool();
-    let status = Command::new(&dlltool)
-        .arg("-m")
-        .arg("i386:x86-64")
-        .arg("-d")
-        .arg(&def_path)
-        .arg("-l")
-        .arg(&lib_out)
-        .status()
-        .unwrap_or_else(|e| {
-            panic!(
-                "Failed to execute {} to generate windhawk.lib: {}",
-                dlltool.display(),
-                e
-            )
-        });
-
-    if !status.success() {
-        panic!(
-            "{} failed with status {:?} while generating windhawk.lib",
-            dlltool.display(),
-            status
-        );
+    if is_msvc {
+        println!("cargo:rustc-cdylib-link-arg=/DEF:{}", def_path.display());
+    } else {
+        println!("cargo:rustc-cdylib-link-arg={}", def_path.display());
     }
 
-    // Copy windhawk.lib right next to windhawk.dll in target/<profile>/
-    if let Some(profile_dir) = find_target_profile_dir(&out_dir) {
-        let target_lib = profile_dir.join("windhawk.lib");
-        if let Err(e) = fs::copy(&lib_out, &target_lib) {
-            println!(
-                "cargo:warning=Could not copy {} to {}: {}",
-                lib_out.display(),
-                target_lib.display(),
-                e
-            );
+    // Generate COFF x86-64 import library `windhawk.lib` for compiling C++ Windhawk mods.
+    let lib_generated = if is_msvc {
+        Command::new("lib.exe")
+            .arg("/NOLOGO")
+            .arg(format!("/DEF:{}", def_path.display()))
+            .arg("/MACHINE:X64")
+            .arg(format!("/OUT:{}", lib_out.display()))
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    } else {
+        let dlltool = find_dlltool();
+        Command::new(&dlltool)
+            .arg("-m")
+            .arg("i386:x86-64")
+            .arg("-d")
+            .arg(&def_path)
+            .arg("-l")
+            .arg(&lib_out)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    };
+
+    if lib_generated {
+        // Copy windhawk.lib right next to windhawk.dll in target/<profile>/
+        if let Some(profile_dir) = find_target_profile_dir(&out_dir) {
+            let target_lib = profile_dir.join("windhawk.lib");
+            if let Err(e) = fs::copy(&lib_out, &target_lib) {
+                println!(
+                    "cargo:warning=Could not copy {} to {}: {}",
+                    lib_out.display(),
+                    target_lib.display(),
+                    e
+                );
+            }
         }
+    } else if !is_msvc {
+        println!("cargo:warning=Could not generate windhawk.lib via dlltool");
     }
 }

@@ -34,7 +34,7 @@ pub fn run_unix_island() {
         .with_inner_size([WIN_W as f32, WIN_H as f32])
         .with_decorations(false)
         .with_transparent(true)
-        .with_always_on_top()
+        .with_window_level(egui::WindowLevel::AlwaysOnTop)
         .with_taskbar(false)
         .with_resizable(false);
 
@@ -151,6 +151,26 @@ impl eframe::App for UnixIslandApp {
         let shape = NotchShape::from_str(&snap.settings.notch_shape);
         let pill = self.current_pill(shape);
 
+        let collapsed_mode = if snap.settings.enable_notifications
+            && snap
+                .active_toast
+                .as_ref()
+                .is_some_and(|t| epoch_ms < t.expires_at_ms)
+        {
+            IslandMode::ToastNotification
+        } else if snap.settings.enable_media
+            && snap.media.active
+            && snap.media.status == MediaPlaybackStatus::Playing
+        {
+            IslandMode::CompactMedia
+        } else {
+            match IdleMode::from_str(&snap.settings.idle_mode) {
+                IdleMode::StealthBezel if !self.pomodoro.running => IslandMode::Stealth,
+                IdleMode::AutoHide if !self.pomodoro.running => IslandMode::Stealth,
+                _ => IslandMode::Idle,
+            }
+        };
+
         // Pointer hover & click handling
         let pointer = ctx.input(|i| i.pointer.hover_pos());
         let clicked = ctx.input(|i| i.pointer.primary_clicked());
@@ -162,7 +182,12 @@ impl eframe::App for UnixIslandApp {
             if inside {
                 self.expanded = true;
                 self.hover_glow = (self.hover_glow + dt * 5.0).min(1.0);
-                let act = hit_test(pill, self.active_tab, self.expanded, &snap, pos.x, pos.y);
+                let hit_mode = if self.expanded {
+                    IslandMode::Expanded
+                } else {
+                    collapsed_mode
+                };
+                let act = hit_test(pos.x, pos.y, hit_mode, self.active_tab, pill);
                 self.hovered_action = act;
                 if clicked {
                     if let Some(action) = act {
@@ -183,24 +208,8 @@ impl eframe::App for UnixIslandApp {
 
         let mode = if self.expanded {
             IslandMode::Expanded
-        } else if snap.settings.enable_notifications
-            && snap
-                .active_toast
-                .as_ref()
-                .is_some_and(|t| epoch_ms < t.expires_at_ms)
-        {
-            IslandMode::ToastNotification
-        } else if snap.settings.enable_media
-            && snap.media.active
-            && snap.media.status == MediaPlaybackStatus::Playing
-        {
-            IslandMode::CompactMedia
         } else {
-            match IdleMode::from_str(&snap.settings.idle_mode) {
-                IdleMode::StealthBezel if !self.pomodoro.running => IslandMode::Stealth,
-                IdleMode::AutoHide if !self.pomodoro.running => IslandMode::Stealth,
-                _ => IslandMode::Idle,
-            }
+            collapsed_mode
         };
 
         let (tw, th, tr, te) = match mode {
@@ -252,9 +261,13 @@ impl eframe::App for UnixIslandApp {
 
         let render_pill = self.current_pill(shape);
         let rs = RenderState {
+            snapshot: &snap,
+            pomodoro: &self.pomodoro,
             mode,
-            tab: self.active_tab,
-            tab_x: self.spring_tab_x.value,
+            collapsed_mode,
+            active_tab: self.active_tab,
+            tab_slide_x: self.spring_tab_x.value,
+            tab_slide_vel: self.spring_tab_x.velocity,
             pill: render_pill,
             expand_t: self.spring_expand.value.clamp(0.0, 1.0),
             eq_phase: self.eq_phase,
@@ -262,9 +275,6 @@ impl eframe::App for UnixIslandApp {
             hover_glow: self.hover_glow,
             press_pulse: self.press_pulse,
             hovered_action: self.hovered_action,
-            snap: &snap,
-            pomodoro: &self.pomodoro,
-            now_epoch_ms: epoch_ms,
         };
 
         let (rgba_premul, _dirty) = self.renderer.render(&rs);
@@ -302,16 +312,14 @@ fn handle_unix_action(
     shared: &SharedIslandState,
 ) {
     match action {
-        HitAction::TabMedia => *active_tab = IslandTab::MediaAdShield,
-        HitAction::TabNotifications => *active_tab = IslandTab::Notifications,
-        HitAction::TabSystem => *active_tab = IslandTab::SystemHud,
-        HitAction::TabFocus => *active_tab = IslandTab::FocusTools,
+        HitAction::SelectTab(tab) => *active_tab = tab,
         HitAction::MediaPlayPause => send_unix_media_cmd("play-pause"),
         HitAction::MediaNext => send_unix_media_cmd("next"),
         HitAction::MediaPrev => send_unix_media_cmd("previous"),
         HitAction::PomodoroToggle => pomodoro.toggle(),
         HitAction::PomodoroReset => pomodoro.reset(),
-        HitAction::NotifClearAll => {
+        HitAction::PomodoroSwitchPhase => pomodoro.switch_phase(),
+        HitAction::ClearNotifications => {
             if let Ok(mut g) = shared.write() {
                 g.notifications.clear();
                 g.unread_notifications = 0;
@@ -319,7 +327,7 @@ fn handle_unix_action(
                 g.bump_revision();
             }
         }
-        HitAction::NotifSendTest => {
+        HitAction::SendTestNotification => {
             if let Ok(mut g) = shared.write() {
                 g.push_toast(
                     "Windhawk Rust",
