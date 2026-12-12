@@ -5,7 +5,9 @@ use std::ptr::{null, null_mut};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, BOOL, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+};
 use windows_sys::Win32::Graphics::Dwm::DwmFlush;
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW,
@@ -15,7 +17,10 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcess, QueryFullProcessImageNameW, SetProcessWorkingSetSize,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
@@ -25,10 +30,10 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClassNameW,
     GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowLongW,
-    GetWindowRect, IsZoomed, KillTimer, LoadCursorW, PeekMessageW, PostQuitMessage,
-    RegisterClassExW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, GWL_STYLE, HWND_TOPMOST,
-    IDC_ARROW, MSG, PM_REMOVE, SM_CXSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SW_HIDE,
+    GetWindowRect, GetWindowThreadProcessId, IsZoomed, KillTimer, LoadCursorW, PeekMessageW,
+    PostQuitMessage, RegisterClassExW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, GWL_STYLE,
+    HWND_TOPMOST, IDC_ARROW, MSG, PM_REMOVE, SM_CXSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SW_HIDE,
     SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_QUIT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_CAPTION,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
@@ -50,9 +55,9 @@ pub const WM_APP_STOP: u32 = WM_APP + 2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 const TIMER_IDLE: usize = 1;
-const IDLE_INTERVAL_MS: u32 = 1000;
-const HOVER_DWELL_MS: u128 = 90;
-const LEAVE_RETRACT_MS: u128 = 320;
+const IDLE_INTERVAL_MS: u32 = 500;
+const HOVER_DWELL_MS: u128 = 200; // prevents accidental expand when switching browser tabs
+const LEAVE_RETRACT_MS: u128 = 240; // snappy return to work
 const VOLUME_TOAST_MS: i64 = 2000;
 
 struct DibSurface {
@@ -368,10 +373,10 @@ impl IslandWindowState {
             }
         }
 
-        // 3. Periodic fullscreen check (~1s) & toast expiration
+        // 3. Fast fullscreen/game check (~450ms) & toast expiration
         let mut state_changed = self.dirty_frame;
         self.dirty_frame = false;
-        if now.duration_since(self.last_fullscreen_check).as_millis() >= 900 {
+        if now.duration_since(self.last_fullscreen_check).as_millis() >= 450 {
             self.last_fullscreen_check = now;
             let fs = detect_fullscreen_app(self.hwnd);
             if let Ok(mut guard) = self.shared.write() {
@@ -411,6 +416,10 @@ impl IslandWindowState {
                     ShowWindow(self.hwnd, SW_HIDE);
                 }
                 self.window_visible = false;
+                self.expanded = false;
+                self.hover_entered_at = None;
+                self.hover_left_at = None;
+                trim_working_set();
             }
             self.set_vsync_mode(false);
             return;
@@ -998,6 +1007,72 @@ unsafe extern "system" fn wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
+fn is_known_game_exe(exe_lower: &str) -> bool {
+    if exe_lower.ends_with("-win64-shipping.exe")
+        || exe_lower.ends_with("-win64-test.exe")
+        || exe_lower.contains("unityplayer")
+    {
+        return true;
+    }
+    matches!(
+        exe_lower,
+        "league of legends.exe"
+            | "valorant.exe"
+            | "cs2.exe"
+            | "csgo.exe"
+            | "dota2.exe"
+            | "genshinimpact.exe"
+            | "yuanshen.exe"
+            | "starrail.exe"
+            | "zenlesszonezero.exe"
+            | "tslgame.exe"
+            | "robloxplayerbeta.exe"
+            | "minecraft.windows.exe"
+            | "overwatch.exe"
+            | "r5apex.exe"
+            | "eldenring.exe"
+            | "cyberpunk2077.exe"
+            | "gta5.exe"
+            | "rdr2.exe"
+            | "fc24.exe"
+            | "fc25.exe"
+            | "fc26.exe"
+            | "narakabladepoint.exe"
+            | "deadlock.exe"
+            | "helldivers2.exe"
+            | "bg3.exe"
+            | "bg3_dx11.exe"
+            | "destiny2.exe"
+            | "warframe.x64.exe"
+            | "rainbowsix.exe"
+            | "cod.exe"
+    )
+}
+
+fn foreground_exe_name_lower(hwnd: HWND) -> Option<String> {
+    unsafe {
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 {
+            return None;
+        }
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0;
+        CloseHandle(h);
+        if !ok || len == 0 {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        let name = full.rsplit('\\').next().unwrap_or(&full);
+        Some(name.to_ascii_lowercase())
+    }
+}
+
 fn detect_fullscreen_app(self_hwnd: HWND) -> bool {
     unsafe {
         let mut quns: i32 = 0;
@@ -1012,24 +1087,28 @@ fn detect_fullscreen_app(self_hwnd: HWND) -> bool {
             return false;
         }
 
-        if IsZoomed(fg) != 0 {
-            return false;
-        }
-
-        let style = GetWindowLongW(fg, GWL_STYLE) as u32;
-        if (style & WS_CAPTION) == WS_CAPTION {
-            return false;
-        }
-
         let mut cls = [0u16; 64];
         let len = GetClassNameW(fg, cls.as_mut_ptr(), cls.len() as i32);
         if len > 0 {
             let name = String::from_utf16_lossy(&cls[..len as usize]);
             if matches!(
                 name.as_str(),
-                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+                "Progman"
+                    | "WorkerW"
+                    | "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "NotifyIconOverflowWindow"
+                    | "TaskListThumbnailWnd"
             ) {
                 return false;
+            }
+        }
+
+        // Fast-path for active games (TFT/LoL, Valorant, CS2, Genshin, Unreal/Unity games, etc.):
+        // immediately hide even in borderless/windowed mode for 0% FPS drop & clean game HUD!
+        if let Some(exe_lower) = foreground_exe_name_lower(fg) {
+            if is_known_game_exe(&exe_lower) {
+                return true;
             }
         }
 
@@ -1048,10 +1127,30 @@ fn detect_fullscreen_app(self_hwnd: HWND) -> bool {
         }
 
         let mr = mi.rcMonitor;
-        win_rect.left <= mr.left
-            && win_rect.top <= mr.top
-            && win_rect.right >= mr.right
-            && win_rect.bottom >= mr.bottom
+        let wr = mi.rcWork;
+        let covers_monitor = win_rect.left <= mr.left + 2
+            && win_rect.top <= mr.top + 2
+            && win_rect.right >= mr.right - 2
+            && win_rect.bottom >= mr.bottom - 2;
+        if !covers_monitor {
+            return false;
+        }
+
+        // Key distinction on Windows 11:
+        // - Normal maximized work apps (Chrome, VS Code, Explorer) stop at `rcWork` (excluding taskbar).
+        // - Borderless fullscreen games & fullscreen videos cover the ENTIRE `rcMonitor` (over taskbar)!
+        let taskbar_visible = (wr.bottom < mr.bottom)
+            || (wr.top > mr.top)
+            || (wr.left > mr.left)
+            || (wr.right < mr.right);
+        if taskbar_visible {
+            return true;
+        }
+
+        // Fallback when user has Windows Taskbar auto-hidden (`rcWork == rcMonitor`):
+        // only treat as fullscreen if window is NOT a standard captioned maximized desktop app.
+        let style = GetWindowLongW(fg, GWL_STYLE) as u32;
+        IsZoomed(fg) == 0 && (style & WS_CAPTION) != WS_CAPTION
     }
 }
 
