@@ -698,20 +698,48 @@ impl IslandRenderer {
         let a = |v: u8| (v as f32 * alpha).round() as u8;
         let pill = state.pill;
         let cy = pill.y + pill.h * 0.5;
+        let style = IslandStyle::from_str(&state.snapshot.settings.style_theme);
+        let is_light = style.is_light();
+        let (_, _, grad_c1, grad_c2, grad_c3, _, _, _) = style.visual_tokens();
 
-        // 40x40 rounded (11px) album art
-        let art_x = pill.x + 11.0;
-        let art_y = cy - 20.0;
-        self.draw_album_art(art_x, art_y, 40.0, 11.0, accent, alpha, None);
+        // Optical concentricity (outer r = 24, padding = 7 -> inner r = 17):
+        // 34x34 crisp circular/squircle album art that hugs the pill curve cleanly with zero clipping!
+        let art_size = (pill.h - 14.0).clamp(28.0, 36.0);
+        let art_r = (pill.r - 7.0).clamp(10.0, art_size * 0.5);
+        let art_x = pill.x + 7.0;
+        let art_y = cy - art_size * 0.5;
+        // Soft radial album-art aura behind the compact artwork
+        draw_radial_ambient_glow(
+            self.pixmap.data_mut(),
+            art_x + art_size * 0.5,
+            cy,
+            46.0,
+            accent,
+            if is_light { 0.14 * alpha } else { 0.24 * alpha },
+            Some(pill),
+        );
+        self.draw_album_art(art_x, art_y, art_size, art_r, accent, alpha, None);
 
-        let title_x = art_x + 52.0;
-        let max_title_w = (pill.w - 134.0).max(80.0);
+        let title_x = art_x + art_size + 11.0;
+        let eq_block_w = 48.0;
+        let max_title_w = (pill.x + pill.w - eq_block_w - title_x - 8.0).max(70.0);
+        let title_col = if is_light {
+            [15, 23, 42, a(255)]
+        } else {
+            [252, 253, 255, a(255)]
+        };
+        let artist_col = if is_light {
+            [71, 85, 105, a(240)]
+        } else {
+            [203, 213, 225, a(235)]
+        };
+
         if state.snapshot.adblock.spotify_ad_muted || state.snapshot.adblock.youtube_ad_active {
             self.draw_text_sharp(
                 "Ad Muted ✓",
                 title_x,
-                cy + 6.0,
-                17.0,
+                cy + 5.5,
+                15.0,
                 true,
                 [74, 222, 128, a(255)],
                 None,
@@ -722,46 +750,58 @@ impl IslandRenderer {
             } else {
                 state.snapshot.media.title.as_str()
             };
-            let title = self.truncate_text(raw_title, 17.0, true, max_title_w);
+            let title = self.truncate_text(raw_title, 14.8, true, max_title_w);
             if state.snapshot.media.artist.is_empty() {
-                self.draw_text_sharp(
-                    &title,
-                    title_x,
-                    cy + 6.0,
-                    17.0,
-                    true,
-                    [248, 250, 252, a(255)],
-                    None,
-                );
+                self.draw_text_sharp(&title, title_x, cy + 5.5, 14.8, true, title_col, None);
             } else {
-                self.draw_text_sharp(
-                    &title,
-                    title_x,
-                    cy - 1.5,
-                    16.5,
-                    true,
-                    [248, 250, 252, a(255)],
-                    None,
-                );
+                self.draw_text_sharp(&title, title_x, cy - 2.2, 14.8, true, title_col, None);
                 let artist =
-                    self.truncate_text(&state.snapshot.media.artist, 12.5, false, max_title_w);
-                self.draw_text_sharp(
-                    &artist,
-                    title_x,
-                    cy + 16.5,
-                    12.5,
-                    false,
-                    [164, 176, 204, a(235)],
-                    None,
-                );
+                    self.truncate_text(&state.snapshot.media.artist, 11.8, false, max_title_w);
+                self.draw_text_sharp(&artist, title_x, cy + 12.6, 11.8, false, artist_col, None);
             }
         }
 
-        // 6-bar neon anime equalizer
-        let eq_x = pill.x + pill.w - 54.0;
+        // 6 razor-thin Apple Music waveform bars matched to album art / active Visual Style
+        let eq_x = pill.x + pill.w - 44.0;
         let playing = state.snapshot.media.status == MediaPlaybackStatus::Playing
             && !state.snapshot.adblock.spotify_ad_muted;
-        draw_anime_equalizer_6(self.pixmap.data_mut(), eq_x, cy, playing, state.eq_phase, alpha);
+        let weights = [0.62_f32, 0.92, 0.78, 1.0, 0.84, 0.56];
+        for (i, w_mul) in weights.iter().enumerate() {
+            let fi = i as f32;
+            let bar_h = if playing {
+                let s1 = (state.eq_phase * 2.5 + fi * 1.15).sin();
+                let s2 = (state.eq_phase * 1.6 - fi * 0.75).cos();
+                let norm = 0.5 + 0.34 * s1 + 0.16 * s2;
+                (4.0 + norm.clamp(0.0, 1.0) * 13.0 * w_mul).clamp(3.5, 17.0)
+            } else {
+                3.5 + 2.5 * w_mul
+            };
+            let t = fi / 5.0;
+            let rgb = if style == IslandStyle::MinimalStealth {
+                [238, 240, 246]
+            } else if style == IslandStyle::FrostedLight {
+                [37, 99, 235]
+            } else if state.snapshot.media.active {
+                let hi = [
+                    accent[0].saturating_add(55),
+                    accent[1].saturating_add(55),
+                    accent[2].saturating_add(55),
+                ];
+                sample_tri_grad(accent, hi, grad_c2, t)
+            } else {
+                sample_tri_grad(grad_c1, grad_c2, grad_c3, t)
+            };
+            fill_rrect_solid(
+                self.pixmap.data_mut(),
+                eq_x + fi * 4.8,
+                cy - bar_h * 0.5,
+                2.5,
+                bar_h,
+                1.25,
+                [rgb[0], rgb[1], rgb[2], a(if playing { 248 } else { 150 })],
+                None,
+            );
+        }
     }
 
     fn draw_volume_toast(&mut self, state: &RenderState<'_>, alpha: f32) {
@@ -2436,7 +2476,10 @@ impl IslandRenderer {
                 outlined.draw(|gx, gy, cov| {
                     let idx = (gy as usize) * w + (gx as usize);
                     if idx < alpha.len() {
-                        alpha[idx] = (cov.clamp(0.0, 1.0) * 255.0).round() as u8;
+                        // Perceptual gamma sharpening (0.74) for Retina-crisp text on dark glass
+                        let c = cov.clamp(0.0, 1.0);
+                        let sharp = if c > 0.001 { c.powf(0.74) } else { 0.0 };
+                        alpha[idx] = (sharp * 255.0).round() as u8;
                     }
                 });
                 CachedGlyph {
@@ -2732,31 +2775,57 @@ fn blend_premul(dst: &mut [u8], sr: u32, sg: u32, sb: u32, sa: u32) {
 }
 
 fn draw_fast_anime_shadow(data: &mut [u8], pill: PillRect, _anim_time: f32) {
-    // Clean, soft neutral-black Apple drop shadow only (zero muddy colored outer ring!)
+    // Smooth analytical cubic-falloff macOS ambient drop shadow (zero hard double-ring banding!)
     let emerge = ((pill.h - STEALTH_H) / 28.0).clamp(0.0, 1.0);
     if emerge <= 0.02 {
         return;
     }
-    fill_rrect_solid(
-        data,
-        pill.x - 4.0,
-        pill.y + 4.0,
-        pill.w + 8.0,
-        pill.h + 8.0,
-        pill.r + 4.0,
-        [0, 0, 0, (44.0 * emerge).round() as u8],
-        None,
-    );
-    fill_rrect_solid(
-        data,
-        pill.x - 1.5,
-        pill.y + 2.0,
-        pill.w + 3.0,
-        pill.h + 4.0,
-        pill.r + 1.5,
-        [0, 0, 0, (58.0 * emerge).round() as u8],
-        None,
-    );
+    let blur = 14.0_f32;
+    let y_off = 4.0_f32;
+    let scx = pill.x + pill.w * 0.5;
+    let scy = pill.y + y_off + pill.h * 0.5;
+    let half_w = pill.w * 0.5;
+    let half_h = pill.h * 0.5;
+    let r = pill.r.min(half_w).min(half_h).max(1.0);
+    let max_a = 92.0 * emerge;
+
+    let x0 = (pill.x - blur).floor().clamp(0.0, WIN_W as f32) as usize;
+    let y0 = (pill.y + y_off - blur * 0.4).floor().clamp(0.0, WIN_H as f32) as usize;
+    let x1 = (pill.x + pill.w + blur).ceil().clamp(0.0, WIN_W as f32) as usize;
+    let y1 = (pill.y + y_off + pill.h + blur).ceil().clamp(0.0, WIN_H as f32) as usize;
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+
+    let stride = WIN_W as usize;
+    for y in y0..y1 {
+        let py = y as f32 + 0.5;
+        let qy = (py - scy).abs() - (half_h - r);
+        let row = y * stride;
+        for x in x0..x1 {
+            let px = x as f32 + 0.5;
+            let qx = (px - scx).abs() - (half_w - r);
+            let dist = if qx > 0.0 && qy > 0.0 {
+                (qx * qx + qy * qy).sqrt() - r
+            } else {
+                qx.max(qy) - r
+            };
+            if dist >= blur {
+                continue;
+            }
+            let a = if dist <= 0.0 {
+                max_a.round() as u32
+            } else {
+                let t = 1.0 - (dist / blur);
+                (t * t * t * max_a).round() as u32
+            };
+            if a == 0 {
+                continue;
+            }
+            let idx = (row + x) * 4;
+            blend_premul(&mut data[idx..idx + 4], 0, 0, 0, a);
+        }
+    }
 }
 
 /// Renders a true flush top-attached Apple / Boring.Notch Dynamic Island silhouette:
