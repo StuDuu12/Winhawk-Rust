@@ -200,11 +200,11 @@ pub enum IdleMode {
 impl IdleMode {
     pub fn from_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
-            "clock" | "always_clock" | "always" => Self::ClockAndStatus,
+            "always_clock" | "always" => Self::ClockAndStatus,
             "minimal" | "minimal_dot" | "dot" => Self::MinimalDot,
             "autohide" | "auto_hide" | "hidden" => Self::AutoHide,
-            // Default: blend seamlessly into the top laptop bezel when idle,
-            // emerging smoothly on music, notifications, volume, charging, or hover!
+            // Default (including legacy "clock"): stay whisper-thin & hidden in the top bezel
+            // so browser tabs stay 100% unobstructed; emerge smoothly only on notifications/media/hover!
             _ => Self::StealthBezel,
         }
     }

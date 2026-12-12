@@ -17,21 +17,21 @@ pub const WIN_W: u32 = 720;
 pub const WIN_H: u32 = 340;
 pub const SHADOW_PAD: f32 = 30.0;
 
-pub const STEALTH_W: f32 = 196.0;
-pub const STEALTH_H: f32 = 8.0;
-pub const STEALTH_R: f32 = 6.0;
+pub const STEALTH_W: f32 = 112.0;
+pub const STEALTH_H: f32 = 6.0;
+pub const STEALTH_R: f32 = 3.0;
 
-pub const IDLE_W: f32 = 340.0;
-pub const IDLE_H: f32 = 52.0;
-pub const IDLE_R: f32 = 26.0;
+pub const IDLE_W: f32 = 240.0;
+pub const IDLE_H: f32 = 38.0;
+pub const IDLE_R: f32 = 19.0;
 
-pub const MINIMAL_W: f32 = 152.0;
-pub const MINIMAL_H: f32 = 38.0;
-pub const MINIMAL_R: f32 = 19.0;
+pub const MINIMAL_W: f32 = 124.0;
+pub const MINIMAL_H: f32 = 28.0;
+pub const MINIMAL_R: f32 = 14.0;
 
-pub const COMPACT_W: f32 = 470.0;
-pub const COMPACT_H: f32 = 58.0;
-pub const COMPACT_R: f32 = 29.0;
+pub const COMPACT_W: f32 = 340.0;
+pub const COMPACT_H: f32 = 48.0;
+pub const COMPACT_R: f32 = 24.0;
 
 pub const TOAST_NOTIF_W: f32 = 560.0;
 pub const TOAST_NOTIF_H: f32 = 92.0;

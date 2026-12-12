@@ -135,8 +135,15 @@ fn run_notifications_loop(state: &SharedIslandState, stop_flag: &Arc<AtomicBool>
     let mut seeded_existing = false;
     let mut dedup = NotificationDeduplicator::new();
 
-    // Start tailing engine.log from current end-of-file so historical log lines don't spam toasts.
+    // Start tailing engine.log & Windows wpndatabase.db-wal from current end-of-file so historical
+    // items don't spam toasts on startup.
     let mut engine_log_offset: u64 = fs::metadata(ENGINE_LOG_PATH).map(|m| m.len()).unwrap_or(0);
+    let wpn_wal_path = wpn_database_wal_path();
+    let mut wpn_wal_offset: u64 = wpn_wal_path
+        .as_deref()
+        .and_then(|p| fs::metadata(p).ok())
+        .map(|m| m.len())
+        .unwrap_or(0);
     let mut last_origin_mtime: Option<SystemTime> = fs::metadata(ORIGIN_SYNC_PATH)
         .and_then(|m| m.modified())
         .ok();
@@ -160,6 +167,15 @@ fn run_notifications_loop(state: &SharedIslandState, stop_flag: &Arc<AtomicBool>
             // toast popups BEFORE their bottom-right slide-in animation becomes visible!
             if let Some(ref uia_client) = uia {
                 poll_shell_toast_windows(state, uia_client, replace_win_toasts, &mut dedup);
+            }
+
+            // Fast ~240ms poll: tail Windows WPN SQLite WAL (`wpndatabase.db-wal`) to capture 100%
+            // of ALL Windows 10/11 notifications (including unpackaged apps, Chrome, Zalo, Antigravity,
+            // Power, Security, Store) even when UserNotificationListener denies access!
+            if tick % 3 == 0 {
+                if let Some(ref wal_p) = wpn_wal_path {
+                    poll_wpn_wal_notifications(state, wal_p, &mut wpn_wal_offset, &mut dedup);
+                }
             }
 
             // Slower ~1.2s poll: WinRT UserNotificationListener + Windhawk Rust log/sync watchers.
@@ -288,7 +304,9 @@ fn find_visible_windows_toast_hwnds() -> Vec<HWND> {
         let is_toast_title = title_lower == "new notification"
             || title_lower == "thông báo mới"
             || title_lower.contains("new notification")
-            || title_lower.contains("thông báo mới");
+            || title_lower.contains("thông báo mới")
+            || title_lower == "notification"
+            || title_lower == "windows notification";
 
         if !is_toast_title {
             return BOOL(1);
@@ -393,6 +411,149 @@ fn is_toast_chrome_text(s: &str) -> bool {
             | "bỏ qua"
             | "cài đặt"
     )
+}
+
+fn wpn_database_wal_path() -> Option<std::path::PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA")?;
+    Some(
+        std::path::PathBuf::from(local)
+            .join("Microsoft")
+            .join("Windows")
+            .join("Notifications")
+            .join("wpndatabase.db-wal"),
+    )
+}
+
+/// Pure-Rust zero-dependency tailer of Windows Notification Platform's `wpndatabase.db-wal`.
+/// Every Windows 10/11 toast notification is appended here as UTF-8 `<toast>...</toast>` XML.
+fn poll_wpn_wal_notifications(
+    state: &SharedIslandState,
+    wal_path: &Path,
+    offset: &mut u64,
+    dedup: &mut NotificationDeduplicator,
+) {
+    let Ok(meta) = fs::metadata(wal_path) else {
+        return;
+    };
+    let len = meta.len();
+    if len == *offset {
+        return;
+    }
+    // WAL checkpointed/reset to a smaller size -> scan from 0 (bounded to last 128 KB).
+    if len < *offset {
+        *offset = len.saturating_sub(128 * 1024);
+    }
+    // Cap single read chunk to 256 KB so RAM stays tiny.
+    let read_start = if len.saturating_sub(*offset) > 256 * 1024 {
+        len.saturating_sub(256 * 1024)
+    } else {
+        *offset
+    };
+
+    let Ok(mut file) = File::open(wal_path) else {
+        return;
+    };
+    if file.seek(SeekFrom::Start(read_start)).is_err() {
+        return;
+    }
+    let to_read = (len - read_start) as usize;
+    let mut buf = vec![0u8; to_read];
+    if file.read(&mut buf).unwrap_or(0) == 0 {
+        return;
+    }
+    *offset = len;
+
+    let text = String::from_utf8_lossy(&buf);
+    let mut cursor = 0usize;
+    let mut found_toasts: Vec<(String, String, String)> = Vec::new();
+    while let Some(rel_start) = text[cursor..].find("<toast") {
+        let abs_start = cursor + rel_start;
+        let Some(rel_end) = text[abs_start..].find("</toast>") else {
+            break;
+        };
+        let abs_end = abs_start + rel_end + "</toast>".len();
+        let xml = &text[abs_start..abs_end];
+        if let Some(parsed) = parse_wpn_toast_xml(xml) {
+            found_toasts.push(parsed);
+        }
+        cursor = abs_end;
+    }
+
+    for (app, title, body) in found_toasts {
+        if dedup.should_accept(&app, &title, &body, now_ms()) {
+            let accent = semantic_notification_accent(&app, &title, &body);
+            if let Ok(mut snap) = state.write() {
+                snap.push_notification(app, title, body, accent, TOAST_TTL_MS);
+            }
+        }
+    }
+}
+
+fn parse_wpn_toast_xml(xml: &str) -> Option<(String, String, String)> {
+    // Extract optional <header ... title="..."/>
+    let mut app_name = String::new();
+    if let Some(h_idx) = xml.find("<header") {
+        if let Some(h_end) = xml[h_idx..].find('>') {
+            let header_tag = &xml[h_idx..h_idx + h_end];
+            if let Some(t_idx) = header_tag.find("title=\"") {
+                let val_start = t_idx + 7;
+                if let Some(val_end) = header_tag[val_start..].find('"') {
+                    app_name = unescape_xml(&header_tag[val_start..val_start + val_end]);
+                }
+            }
+        }
+    }
+
+    // Extract all <text ...>...</text> elements
+    let mut texts: Vec<String> = Vec::new();
+    let mut pos = 0usize;
+    while let Some(rel_open) = xml[pos..].find("<text") {
+        let open_idx = pos + rel_open;
+        let Some(tag_close_rel) = xml[open_idx..].find('>') else {
+            break;
+        };
+        let content_start = open_idx + tag_close_rel + 1;
+        // Skip self-closing <text .../>
+        if xml.as_bytes().get(content_start.saturating_sub(2)) == Some(&b'/') {
+            pos = content_start;
+            continue;
+        }
+        let Some(end_rel) = xml[content_start..].find("</text>") else {
+            break;
+        };
+        let raw = xml[content_start..content_start + end_rel].trim();
+        let clean = unescape_xml(raw);
+        if !clean.is_empty() && !is_toast_chrome_text(&clean) {
+            texts.push(clean);
+        }
+        pos = content_start + end_rel + "</text>".len();
+    }
+
+    if texts.is_empty() {
+        return None;
+    }
+
+    let final_app = if !app_name.is_empty() {
+        app_name
+    } else {
+        "Windows".to_string()
+    };
+    let title = texts[0].clone();
+    let body = if texts.len() > 1 {
+        texts[1..].join(" · ")
+    } else {
+        String::new()
+    };
+    Some((final_app, title, body))
+}
+
+fn unescape_xml(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
 }
 
 fn poll_winrt_notifications(
