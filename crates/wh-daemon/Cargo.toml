@@ -1,0 +1,36 @@
+[package]
+name = "wh-daemon"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust Windhawk background injector daemon, Windows service, system tray, and standalone migrator"
+
+[lib]
+name = "wh_daemon"
+path = "src/lib.rs"
+
+[[bin]]
+name = "windhawk-rust-daemon"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+winreg = "0.55"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

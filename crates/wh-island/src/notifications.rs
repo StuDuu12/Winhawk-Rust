@@ -1,0 +1,625 @@
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, SystemTime};
+
+use windows::core::{PWSTR, VARIANT};
+use windows::UI::Notifications::Management::{
+    UserNotificationListener, UserNotificationListenerAccessStatus,
+};
+use windows::UI::Notifications::{KnownNotificationBindings, NotificationKinds};
+use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+};
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, TreeScope_Descendants, UIA_ControlTypePropertyId,
+    UIA_TextControlTypeId,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetClassNameW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+    ShowWindow, SW_HIDE,
+};
+
+use crate::state::{now_ms, SharedIslandState};
+
+const ENGINE_LOG_PATH: &str = r"C:\ProgramData\WindhawkRust\Logs\engine.log";
+const ORIGIN_SYNC_PATH: &str = r"C:\ProgramData\WindhawkRust\origin_sync.json";
+const DEDUP_WINDOW_MS: i64 = 4_000;
+const TOAST_TTL_MS: i64 = 5_000;
+
+/// Deduplicates notifications by normalized `(app, title, body)` within a 4-second window.
+#[derive(Debug, Default)]
+pub struct NotificationDeduplicator {
+    recent: HashMap<(String, String, String), i64>,
+}
+
+impl NotificationDeduplicator {
+    pub fn new() -> Self {
+        Self {
+            recent: HashMap::new(),
+        }
+    }
+
+    pub fn should_accept(&mut self, app: &str, title: &str, body: &str, current_ms: i64) -> bool {
+        self.recent
+            .retain(|_, ts| current_ms.saturating_sub(*ts) < DEDUP_WINDOW_MS);
+
+        let key = (
+            app.trim().to_ascii_lowercase(),
+            title.trim().to_ascii_lowercase(),
+            body.trim().to_ascii_lowercase(),
+        );
+        if key.1.is_empty() && key.2.is_empty() {
+            return false;
+        }
+        if let Some(&prev) = self.recent.get(&key) {
+            if current_ms.saturating_sub(prev) < DEDUP_WINDOW_MS {
+                return false;
+            }
+        }
+        self.recent.insert(key, current_ms);
+        true
+    }
+}
+
+/// Public command helpers for UI / command router integration.
+#[allow(dead_code)]
+pub fn send_test_notification(state: &SharedIslandState) {
+    if let Ok(mut snap) = state.write() {
+        snap.push_test_notification();
+    }
+}
+
+#[allow(dead_code)]
+pub fn clear_notifications(state: &SharedIslandState) {
+    if let Ok(mut snap) = state.write() {
+        snap.clear_notifications();
+    }
+}
+
+#[allow(dead_code)]
+pub fn dismiss_active_toast(state: &SharedIslandState) {
+    if let Ok(mut snap) = state.write() {
+        snap.dismiss_active_toast();
+    }
+}
+
+#[allow(dead_code)]
+pub fn toggle_replace_windows_notifications(state: &SharedIslandState) -> bool {
+    if let Ok(mut snap) = state.write() {
+        snap.settings.replace_windows_notifications = !snap.settings.replace_windows_notifications;
+        let now_on = snap.settings.replace_windows_notifications;
+        snap.bump_revision();
+        return now_on;
+    }
+    true
+}
+
+/// Spawns the background notifications listener & Windows toast replacement thread.
+/// Captures live Windows toast popups from `ShellExperienceHost.exe` via UIA (and optionally hides
+/// them with `SW_HIDE` when `replace_windows_notifications` is enabled), plus WinRT
+/// `UserNotificationListener`, `engine.log`, and `origin_sync.json`.
+pub fn spawn_notifications_worker(
+    state: SharedIslandState,
+    stop_flag: Arc<AtomicBool>,
+) -> thread::JoinHandle<()> {
+    thread::Builder::new()
+        .name("island-notifications".to_string())
+        .spawn(move || {
+            let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+            run_notifications_loop(&state, &stop_flag);
+            if com_ok {
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+        })
+        .expect("failed to spawn island-notifications thread")
+}
+
+fn run_notifications_loop(state: &SharedIslandState, stop_flag: &Arc<AtomicBool>) {
+    let listener = UserNotificationListener::Current().ok();
+    let uia: Option<IUIAutomation> =
+        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() };
+
+    let mut seen_ids: HashSet<u32> = HashSet::new();
+    let mut seeded_existing = false;
+    let mut dedup = NotificationDeduplicator::new();
+
+    // Start tailing engine.log from current end-of-file so historical log lines don't spam toasts.
+    let mut engine_log_offset: u64 = fs::metadata(ENGINE_LOG_PATH).map(|m| m.len()).unwrap_or(0);
+    let mut last_origin_mtime: Option<SystemTime> = fs::metadata(ORIGIN_SYNC_PATH)
+        .and_then(|m| m.modified())
+        .ok();
+    let mut last_origin_event_sig: String = read_latest_origin_update_event().unwrap_or_default();
+
+    let mut tick: u32 = 0;
+
+    while !stop_flag.load(Ordering::Relaxed) {
+        let (enabled, replace_win_toasts) = state
+            .read()
+            .map(|s| {
+                (
+                    s.settings.enable_notifications,
+                    s.settings.replace_windows_notifications,
+                )
+            })
+            .unwrap_or((true, true));
+
+        if enabled {
+            // Fast 250ms poll: capture & optionally replace native ShellExperienceHost toast popups.
+            if let Some(ref uia_client) = uia {
+                poll_shell_toast_windows(state, uia_client, replace_win_toasts, &mut dedup);
+            }
+
+            // Slower ~1.25s poll: WinRT UserNotificationListener + Windhawk Rust log/sync watchers.
+            if tick % 5 == 0 {
+                if let Some(ref l) = listener {
+                    poll_winrt_notifications(state, l, &mut seen_ids, &mut seeded_existing, &mut dedup);
+                }
+                poll_engine_log(state, &mut engine_log_offset, &mut dedup);
+                poll_origin_sync(
+                    state,
+                    &mut last_origin_mtime,
+                    &mut last_origin_event_sig,
+                    &mut dedup,
+                );
+            }
+        }
+
+        tick = tick.wrapping_add(1);
+        thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Scans visible top-level windows for Windows 10/11 `ShellExperienceHost.exe` toast popups
+/// (`Windows.UI.Core.CoreWindow` titled "New notification" / "Thông báo mới"), extracts text
+/// via UIA, pushes into `IslandSnapshot`, and hides the native popup when replacement is enabled.
+fn poll_shell_toast_windows(
+    state: &SharedIslandState,
+    uia: &IUIAutomation,
+    replace_win_toasts: bool,
+    dedup: &mut NotificationDeduplicator,
+) {
+    let toast_hwnds = find_visible_windows_toast_hwnds();
+    for hwnd in toast_hwnds {
+        if let Some((app, title, body)) = extract_uia_toast_text(uia, hwnd) {
+            if dedup.should_accept(&app, &title, &body, now_ms()) {
+                if let Ok(mut snap) = state.write() {
+                    snap.push_notification(
+                        app,
+                        if title.is_empty() {
+                            "New Notification".to_string()
+                        } else {
+                            title
+                        },
+                        body,
+                        [255, 107, 157],
+                        TOAST_TTL_MS,
+                    );
+                }
+            }
+            if replace_win_toasts {
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+            }
+        }
+    }
+}
+
+fn find_visible_windows_toast_hwnds() -> Vec<HWND> {
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+
+        let mut class_buf = [0u16; 64];
+        let class_len = GetClassNameW(hwnd, &mut class_buf);
+        if class_len <= 0 {
+            return BOOL(1);
+        }
+        let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
+        if class_name != "Windows.UI.Core.CoreWindow" {
+            return BOOL(1);
+        }
+
+        let mut title_buf = [0u16; 128];
+        let title_len = GetWindowTextW(hwnd, &mut title_buf);
+        if title_len <= 0 {
+            return BOOL(1);
+        }
+        let title = String::from_utf16_lossy(&title_buf[..title_len as usize]);
+        let title_lower = title.trim().to_ascii_lowercase();
+        let is_toast_title = title_lower == "new notification"
+            || title_lower == "thông báo mới"
+            || title_lower.contains("new notification")
+            || title_lower.contains("thông báo mới");
+
+        if !is_toast_title {
+            return BOOL(1);
+        }
+
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return BOOL(1);
+        }
+        if let Some(exe) = query_process_exe_name(pid) {
+            if exe.eq_ignore_ascii_case("shellexperiencehost.exe") {
+                let list = &mut *(lparam.0 as *mut Vec<HWND>);
+                list.push(hwnd);
+            }
+        }
+
+        BOOL(1)
+    }
+
+    let mut found: Vec<HWND> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut found as *mut Vec<HWND> as isize));
+    }
+    found
+}
+
+fn query_process_exe_name(pid: u32) -> Option<String> {
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+        if !ok || len == 0 {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        Some(full.rsplit('\\').next().unwrap_or(&full).to_string())
+    }
+}
+
+fn extract_uia_toast_text(uia: &IUIAutomation, hwnd: HWND) -> Option<(String, String, String)> {
+    unsafe {
+        let root = uia.ElementFromHandle(hwnd).ok()?;
+        let text_variant = VARIANT::from(UIA_TextControlTypeId.0);
+        let cond = uia
+            .CreatePropertyCondition(UIA_ControlTypePropertyId, &text_variant)
+            .ok()?;
+        let elements = root.FindAll(TreeScope_Descendants, &cond).ok()?;
+        let count = elements.Length().unwrap_or(0).min(24);
+        let mut lines: Vec<String> = Vec::new();
+
+        for i in 0..count {
+            let Ok(el) = elements.GetElement(i) else {
+                continue;
+            };
+            let Ok(name_bstr) = el.CurrentName() else {
+                continue;
+            };
+            let s = name_bstr.to_string().trim().to_string();
+            if s.is_empty() || is_toast_chrome_text(&s) {
+                continue;
+            }
+            if lines.last().map(|prev| prev == &s).unwrap_or(false) {
+                continue;
+            }
+            lines.push(s);
+        }
+
+        match lines.len() {
+            0 => None,
+            1 => Some(("Windows".to_string(), lines[0].clone(), String::new())),
+            2 => Some(("Windows".to_string(), lines[0].clone(), lines[1].clone())),
+            _ => Some((
+                lines[0].clone(),
+                lines[1].clone(),
+                lines[2..].join(" · "),
+            )),
+        }
+    }
+}
+
+fn is_toast_chrome_text(s: &str) -> bool {
+    let lower = s.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "close"
+            | "dismiss"
+            | "settings"
+            | "new notification"
+            | "thông báo mới"
+            | "đóng"
+            | "bỏ qua"
+            | "cài đặt"
+    )
+}
+
+fn poll_winrt_notifications(
+    state: &SharedIslandState,
+    listener: &UserNotificationListener,
+    seen_ids: &mut HashSet<u32>,
+    seeded_existing: &mut bool,
+    dedup: &mut NotificationDeduplicator,
+) {
+    let Ok(access) = listener.GetAccessStatus() else {
+        return;
+    };
+    if access != UserNotificationListenerAccessStatus::Allowed {
+        return;
+    }
+
+    let Ok(list) = listener
+        .GetNotificationsAsync(NotificationKinds::Toast)
+        .and_then(|op| op.get())
+    else {
+        return;
+    };
+
+    let count = list.Size().unwrap_or(0);
+    let mut current_ids = HashSet::with_capacity(count as usize);
+
+    for i in 0..count {
+        let Ok(notif) = list.GetAt(i) else {
+            continue;
+        };
+        let Ok(id) = notif.Id() else {
+            continue;
+        };
+        current_ids.insert(id);
+
+        if !*seeded_existing {
+            seen_ids.insert(id);
+            continue;
+        }
+        if !seen_ids.insert(id) {
+            continue;
+        }
+
+        let app_name = notif
+            .AppInfo()
+            .and_then(|info| info.DisplayInfo())
+            .and_then(|disp| disp.DisplayName())
+            .map(|s| s.to_string_lossy())
+            .unwrap_or_else(|_| "Windows".to_string());
+
+        let (title, body) = extract_winrt_toast_text(&notif);
+        if title.is_empty() && body.is_empty() {
+            continue;
+        }
+
+        let final_title = if title.is_empty() {
+            "Notification".to_string()
+        } else {
+            title
+        };
+        if !dedup.should_accept(&app_name, &final_title, &body, now_ms()) {
+            continue;
+        }
+
+        if let Ok(mut snap) = state.write() {
+            snap.push_notification(app_name, final_title, body, [96, 165, 250], TOAST_TTL_MS);
+        }
+    }
+
+    *seeded_existing = true;
+    if seen_ids.len() > 256 {
+        seen_ids.retain(|id| current_ids.contains(id));
+    }
+}
+
+fn extract_winrt_toast_text(notif: &windows::UI::Notifications::UserNotification) -> (String, String) {
+    let Ok(inner) = notif.Notification() else {
+        return (String::new(), String::new());
+    };
+    let Ok(visual) = inner.Visual() else {
+        return (String::new(), String::new());
+    };
+    let Ok(template) = KnownNotificationBindings::ToastGeneric() else {
+        return (String::new(), String::new());
+    };
+    let Ok(binding) = visual.GetBinding(&template) else {
+        return (String::new(), String::new());
+    };
+    let Ok(elements) = binding.GetTextElements() else {
+        return (String::new(), String::new());
+    };
+    let count = elements.Size().unwrap_or(0);
+    let mut lines = Vec::new();
+    for i in 0..count {
+        if let Ok(el) = elements.GetAt(i) {
+            if let Ok(text) = el.Text() {
+                let s = text.to_string_lossy().trim().to_string();
+                if !s.is_empty() {
+                    lines.push(s);
+                }
+            }
+        }
+    }
+    match lines.len() {
+        0 => (String::new(), String::new()),
+        1 => (lines[0].clone(), String::new()),
+        _ => (lines[0].clone(), lines[1..].join(" · ")),
+    }
+}
+
+fn poll_engine_log(
+    state: &SharedIslandState,
+    offset: &mut u64,
+    dedup: &mut NotificationDeduplicator,
+) {
+    let path = Path::new(ENGINE_LOG_PATH);
+    let Ok(meta) = fs::metadata(path) else {
+        return;
+    };
+    let len = meta.len();
+    if len < *offset {
+        *offset = 0;
+    }
+    if len == *offset {
+        return;
+    }
+
+    let to_read = (len - *offset).min(16 * 1024) as usize;
+    let Ok(mut file) = File::open(path) else {
+        return;
+    };
+    if file.seek(SeekFrom::Start(*offset)).is_err() {
+        return;
+    }
+    let mut buf = vec![0u8; to_read];
+    let Ok(n) = file.read(&mut buf) else {
+        return;
+    };
+    *offset += n as u64;
+
+    let chunk = String::from_utf8_lossy(&buf[..n]);
+    for line in chunk.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        // Only surface genuine engine errors (not routine background process injections)
+        if lower.contains("error") && !lower.contains("lenovovantage") {
+            let accent = [239, 68, 68];
+            let title = "Windhawk Engine Alert";
+            if dedup.should_accept("Windhawk Rust", title, trimmed, now_ms()) {
+                if let Ok(mut snap) = state.write() {
+                    snap.push_notification("Windhawk Rust", title, trimmed, accent, TOAST_TTL_MS);
+                }
+            }
+            break;
+        }
+    }
+}
+
+/// Extract the latest *actual* mod-update event message from `origin_sync.json`
+/// (ignoring routine 5-minute `304 Not Modified` / timestamp-only checks).
+fn read_latest_origin_update_event() -> Option<String> {
+    let raw = fs::read_to_string(ORIGIN_SYNC_PATH).ok()?;
+    let events_pos = raw.find("\"recent_events\"")?;
+    let tail = &raw[events_pos..];
+    // Find the last `"message": "..."` inside recent_events
+    let msg_key = "\"message\":";
+    let mut latest_msg: Option<String> = None;
+    let mut search_from = 0usize;
+    while let Some(rel) = tail[search_from..].find(msg_key) {
+        let start = search_from + rel + msg_key.len();
+        let after = tail[start..].trim_start();
+        if let Some(stripped) = after.strip_prefix('"') {
+            if let Some(end_q) = stripped.find('"') {
+                let msg = &stripped[..end_q];
+                let lower = msg.to_ascii_lowercase();
+                if lower.contains("auto-updated")
+                    || lower.contains("updated '")
+                    || lower.contains("installed")
+                {
+                    latest_msg = Some(msg.to_string());
+                }
+                search_from = start + end_q + 2;
+                continue;
+            }
+        }
+        search_from = start;
+    }
+    latest_msg
+}
+
+fn poll_origin_sync(
+    state: &SharedIslandState,
+    last_mtime: &mut Option<SystemTime>,
+    last_event_sig: &mut String,
+    dedup: &mut NotificationDeduplicator,
+) {
+    let Ok(mtime) = fs::metadata(ORIGIN_SYNC_PATH).and_then(|m| m.modified()) else {
+        return;
+    };
+    let changed = match *last_mtime {
+        Some(prev) => mtime > prev,
+        None => {
+            *last_mtime = Some(mtime);
+            false
+        }
+    };
+    if !changed {
+        return;
+    }
+    *last_mtime = Some(mtime);
+
+    // Only notify when an actual mod was updated (never on routine 5-min 304 Not Modified checks!)
+    if let Some(msg) = read_latest_origin_update_event() {
+        if msg != *last_event_sig {
+            *last_event_sig = msg.clone();
+            if dedup.should_accept("Windhawk Rust", "Origin Mod Updated", &msg, now_ms()) {
+                if let Ok(mut snap) = state.write() {
+                    snap.push_notification(
+                        "Windhawk Rust",
+                        "Origin Mod Updated",
+                        msg,
+                        [34, 197, 94],
+                        TOAST_TTL_MS,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{IslandSnapshot, MAX_NOTIFICATION_HISTORY};
+
+    #[test]
+    fn test_notification_dedup_within_4s() {
+        let mut dedup = NotificationDeduplicator::new();
+        assert!(dedup.should_accept("Discord", "New Message", "Hello!", 10_000));
+        // Duplicate within 4s (even with different casing/whitespace) must be rejected.
+        assert!(!dedup.should_accept(" discord ", "new message", "hello!", 12_500));
+        // Different body is accepted immediately.
+        assert!(dedup.should_accept("Discord", "New Message", "Second msg", 12_500));
+        // Same notification after 4s window expires is accepted again.
+        assert!(dedup.should_accept("Discord", "New Message", "Hello!", 14_001));
+    }
+
+    #[test]
+    fn test_notification_history_cap_and_unread_count() {
+        let mut snap = IslandSnapshot::default();
+        for i in 0..25 {
+            snap.push_notification(
+                "App",
+                format!("Title {}", i),
+                format!("Body {}", i),
+                [255, 107, 157],
+                5000,
+            );
+        }
+        assert_eq!(snap.notification_history.len(), MAX_NOTIFICATION_HISTORY);
+        assert_eq!(snap.notification_history[0].title, "Title 24");
+        assert_eq!(snap.unread_notifications, MAX_NOTIFICATION_HISTORY);
+        assert_eq!(snap.toast_duration_ms, 5000);
+
+        snap.mark_notifications_read();
+        assert_eq!(snap.unread_notifications, 0);
+
+        snap.dismiss_active_toast();
+        assert!(snap.active_toast.is_none());
+
+        snap.clear_notifications();
+        assert!(snap.notification_history.is_empty());
+        assert_eq!(snap.unread_notifications, 0);
+    }
+}

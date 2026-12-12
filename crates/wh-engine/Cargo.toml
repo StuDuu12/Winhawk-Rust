@@ -1,0 +1,28 @@
+[package]
+name = "wh-engine"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust Windhawk Engine DLL (windhawk.dll) compatible with Windhawk C ABI"
+
+[lib]
+name = "windhawk"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "encoder", "block_encoder", "intel", "instr_info"] }
+pdb = "0.8"
+msvc-demangler = "0.11"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinHttp",
+    "Win32_Security",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }

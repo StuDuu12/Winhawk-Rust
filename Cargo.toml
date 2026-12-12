@@ -1,0 +1,38 @@
+[workspace]
+members = [".", "crates/wh-engine", "crates/wh-daemon", "crates/wh-island"]
+resolver = "2"
+
+[package]
+name = "winhawk-rust"
+version = "0.1.0"
+edition = "2021"
+description = "Native Rust desktop client for Windhawk"
+
+[lib]
+name = "winhawk_rust"
+path = "src/lib.rs"
+
+[[bin]]
+name = "winhawk-rust"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "0.31"
+egui = "0.31"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "native-tls"] }
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+open = "5"
+rand = "0.8"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
