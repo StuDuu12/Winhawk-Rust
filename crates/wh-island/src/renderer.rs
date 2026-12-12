@@ -384,16 +384,39 @@ impl IslandRenderer {
             None
         };
 
-        if state.expand_t > 0.48 {
-            let motif_alpha = ((state.expand_t - 0.48) / 0.52).clamp(0.0, 1.0);
+        if state.expand_t > 0.42 {
+            let motif_alpha = ((state.expand_t - 0.42) / 0.58).clamp(0.0, 1.0);
             if motif_alpha > 0.02 {
-                draw_sakura_bokeh_bg(
-                    &mut self.pixmap,
-                    state.pill,
-                    state.anim_time,
-                    motif_alpha,
-                    clip_pill,
-                );
+                if style == IslandStyle::SakuraAnime {
+                    draw_sakura_bokeh_bg(
+                        &mut self.pixmap,
+                        state.pill,
+                        state.anim_time,
+                        motif_alpha,
+                        clip_pill,
+                    );
+                } else {
+                    // Apple iOS 17 / Liquid Glass soft radial ambient glow behind album art
+                    let glow_rgb = if state.snapshot.media.active {
+                        accent_rgb
+                    } else {
+                        let (_, _, r1, r2, _, _, _, _) = style.visual_tokens();
+                        [
+                            ((r1[0] as u16 + r2[0] as u16) / 2) as u8,
+                            ((r1[1] as u16 + r2[1] as u16) / 2) as u8,
+                            ((r1[2] as u16 + r2[2] as u16) / 2) as u8,
+                        ]
+                    };
+                    draw_radial_ambient_glow(
+                        self.pixmap.data_mut(),
+                        state.pill.x + 86.0,
+                        state.pill.y + 114.0,
+                        168.0,
+                        glow_rgb,
+                        if style.is_light() { 0.14 * motif_alpha } else { 0.22 * motif_alpha },
+                        Some(state.pill),
+                    );
+                }
             }
         }
 
@@ -1040,10 +1063,10 @@ impl IslandRenderer {
         );
 
         let tabs = [
-            (IslandTab::MediaAdShield, "Media & Shield", TAB_X_MEDIA),
-            (IslandTab::Notifications, "Notifications", TAB_X_NOTIF),
-            (IslandTab::SystemHud, "System HUD", TAB_X_SYSTEM),
-            (IslandTab::FocusTools, "Focus & Tools", TAB_X_FOCUS),
+            (IslandTab::MediaAdShield, "Media", TAB_X_MEDIA),
+            (IslandTab::Notifications, "Alerts", TAB_X_NOTIF),
+            (IslandTab::SystemHud, "System", TAB_X_SYSTEM),
+            (IslandTab::FocusTools, "Focus", TAB_X_FOCUS),
         ];
         for (tab, label, rel_x) in tabs {
             let tx = ox + rel_x;
@@ -1148,39 +1171,35 @@ impl IslandRenderer {
             clip,
         );
 
-        // Animated 6-bar equalizer on top-right (themed per IslandStyle!)
+        // Animated 6-bar liquid waveform equalizer on top-right (graduated silhouette even when idle!)
         let is_playing = media.status == MediaPlaybackStatus::Playing;
-        let eq_x = ox + 592.0;
+        let eq_x = ox + 590.0;
         let eq_cy = oy + 74.0;
+        let idle_heights = [7.0_f32, 13.0, 18.0, 14.0, 9.0, 6.0];
         for i in 0..6 {
             let phase = state.eq_phase * 2.4 + (i as f32) * 0.85;
             let bar_h = if is_playing {
-                5.0 + (0.5 + 0.5 * phase.sin()) * 15.0
+                6.0 + (0.5 + 0.5 * phase.sin()) * 17.0
             } else {
-                4.0
+                idle_heights[i] * (0.85 + 0.15 * (state.anim_time * 1.4 + i as f32 * 0.6).sin())
             };
             let t = i as f32 / 5.0;
-            let c = if is_playing {
-                if style == IslandStyle::MinimalStealth {
-                    [235, 235, 240]
-                } else if style == IslandStyle::FrostedLight {
-                    [37, 99, 235]
-                } else {
-                    sample_tri_grad(grad_c1, grad_c2, grad_c3, t)
-                }
-            } else if is_light {
-                [148, 163, 184]
+            let c = if style == IslandStyle::MinimalStealth {
+                [235, 235, 240]
+            } else if style == IslandStyle::FrostedLight {
+                [37, 99, 235]
             } else {
-                [72, 78, 98]
+                sample_tri_grad(grad_c1, grad_c2, grad_c3, t)
             };
+            let bar_a = if is_playing { a(250) } else { a(135) };
             fill_rrect_solid(
                 self.pixmap.data_mut(),
-                eq_x + (i as f32) * 7.0,
+                eq_x + (i as f32) * 7.5,
                 eq_cy - bar_h * 0.5,
-                3.5,
+                4.0,
                 bar_h,
-                1.75,
-                [c[0], c[1], c[2], a(245)],
+                2.0,
+                [c[0], c[1], c[2], bar_a],
                 clip,
             );
         }
@@ -1287,6 +1306,22 @@ impl IslandRenderer {
             clip,
         );
 
+        // Subtle Liquid-Glass hairline divider between Hero Media & Control Dock
+        fill_rrect_solid(
+            self.pixmap.data_mut(),
+            ox + 28.0,
+            oy + 186.0,
+            608.0,
+            1.0,
+            0.5,
+            if is_light {
+                [148, 163, 184, a(65)]
+            } else {
+                [255, 255, 255, a(24)]
+            },
+            clip,
+        );
+
         // Bottom Unified Apple Control Dock (y = 196..252):
         // Left: AdShield toggle pill | Center: Prev / Play-Pause / Next | Right: MV3 Ext
         let shield_on = state.snapshot.settings.enable_spotify_adblock
@@ -1356,14 +1391,24 @@ impl IslandRenderer {
 
         let pp_hov = state.hovered_action == Some(HitAction::MediaPlayPause);
         let pp_pad = if pp_hov { state.press_pulse * 1.5 } else { 0.0 };
+        // Soft luminous aura behind hero Play/Pause button (iOS 17 / Liquid Glass polish)
+        draw_radial_ambient_glow(
+            self.pixmap.data_mut(),
+            ox + 335.0,
+            oy + 223.0,
+            36.0,
+            if is_light { [59, 130, 246] } else { grad_c2 },
+            if pp_hov { 0.34 * alpha } else { 0.18 * alpha },
+            clip,
+        );
         fill_rrect_solid(
             self.pixmap.data_mut(),
-            ox + 312.0 + pp_pad,
-            oy + 200.0 + pp_pad,
-            46.0 - pp_pad * 2.0,
-            46.0 - pp_pad * 2.0,
-            23.0,
-            hover_tint([248, 250, 255], [255, 232, 244], pp_hov, state.hover_glow, a(255)),
+            ox + 311.0 + pp_pad,
+            oy + 199.0 + pp_pad,
+            48.0 - pp_pad * 2.0,
+            48.0 - pp_pad * 2.0,
+            24.0,
+            hover_tint([250, 252, 255], [235, 244, 255], pp_hov, state.hover_glow, a(255)),
             clip,
         );
         if clip.is_none() || clip.unwrap().contains(ox + 335.0, oy + 223.0) {
@@ -2129,15 +2174,65 @@ impl IslandRenderer {
                 );
             }
         } else if clip.is_none() || clip.unwrap().contains(x + size * 0.5, y + size * 0.5) {
+            // Apple Music / Liquid Glass layered gradient audio-disc emblem (replaces flat star)
+            let c1 = [
+                (_accent[0] as u16 * 60 / 100 + 28) as u8,
+                (_accent[1] as u16 * 55 / 100 + 34) as u8,
+                (_accent[2] as u16 * 75 / 100 + 58) as u8,
+            ];
+            let c2 = [
+                (_accent[0] as u16 * 35 / 100 + 18) as u8,
+                (_accent[1] as u16 * 30 / 100 + 22) as u8,
+                (_accent[2] as u16 * 50 / 100 + 44) as u8,
+            ];
+            fill_rrect_hgrad3(
+                self.pixmap.data_mut(),
+                x + 1.0,
+                y + 1.0,
+                (size - 2.0).max(1.0),
+                (size - 2.0).max(1.0),
+                (radius - 1.0).max(1.0),
+                c1,
+                c2,
+                [24, 30, 52],
+                (235.0 * alpha).round() as u8,
+                clip,
+            );
             let cx = x + size * 0.5;
             let cy = y + size * 0.5;
-            draw_star4(
-                &mut self.pixmap,
-                cx,
-                cy,
-                size * 0.24,
-                [255, 168, 210, ((235.0 * alpha).round() as u8)],
+            // Subtle concentric frosted disc ring
+            let ring_r = size * 0.30;
+            draw_card_box(
+                self.pixmap.data_mut(),
+                cx - ring_r,
+                cy - ring_r,
+                ring_r * 2.0,
+                ring_r * 2.0,
+                ring_r,
+                [255, 255, 255, (18.0 * alpha).round() as u8],
+                [255, 255, 255, (72.0 * alpha).round() as u8],
+                clip,
             );
+            // Crisp 3-bar Apple audio waveform icon centered inside the disc
+            let bw = (size * 0.068).max(3.0);
+            let gap = bw * 1.9;
+            let bar_specs = [
+                (-gap, size * 0.18),
+                (0.0, size * 0.30),
+                (gap, size * 0.21),
+            ];
+            for (dx, bh) in bar_specs {
+                fill_rrect_solid(
+                    self.pixmap.data_mut(),
+                    cx + dx - bw * 0.5,
+                    cy - bh * 0.5,
+                    bw,
+                    bh,
+                    bw * 0.5,
+                    [248, 250, 255, (242.0 * alpha).round() as u8],
+                    clip,
+                );
+            }
         }
     }
 
@@ -2589,11 +2684,11 @@ fn draw_anime_glass_pill(
 
     let stride = WIN_W as usize;
     let body_a = if style.is_liquid_glass() {
-        (174.0 + 28.0 * emerge).round() as u32
+        (232.0 + 18.0 * emerge).round() as u32
     } else if style.is_light() {
-        (212.0 + 34.0 * emerge).round() as u32
+        (228.0 + 22.0 * emerge).round() as u32
     } else {
-        (218.0 + 35.0 * emerge).round() as u32
+        (230.0 + 23.0 * emerge).round() as u32
     };
     let rim_thickness = match style {
         IslandStyle::AppleOled | IslandStyle::MinimalStealth => 1.15_f32,
@@ -3016,6 +3111,70 @@ fn draw_card_box(
         fill,
         clip,
     );
+}
+
+/// Soft analytical radial ambient glow (Apple Music / Liquid Glass backlight, clipped to pill).
+fn draw_radial_ambient_glow(
+    data: &mut [u8],
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    rgb: [u8; 3],
+    max_alpha: f32,
+    clip: Option<PillRect>,
+) {
+    if radius <= 1.0 || max_alpha <= 0.005 {
+        return;
+    }
+    let mut x0 = (cx - radius).floor().clamp(0.0, WIN_W as f32) as usize;
+    let mut y0 = (cy - radius).floor().clamp(0.0, WIN_H as f32) as usize;
+    let mut x1 = (cx + radius).ceil().clamp(0.0, WIN_W as f32) as usize;
+    let mut y1 = (cy + radius).ceil().clamp(0.0, WIN_H as f32) as usize;
+    if let Some(cp) = clip {
+        x0 = x0.max(cp.x.floor().clamp(0.0, WIN_W as f32) as usize);
+        y0 = y0.max(cp.y.floor().clamp(0.0, WIN_H as f32) as usize);
+        x1 = x1.min((cp.x + cp.w).ceil().clamp(0.0, WIN_W as f32) as usize);
+        y1 = y1.min((cp.y + cp.h).ceil().clamp(0.0, WIN_H as f32) as usize);
+    }
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let inv_r2 = 1.0 / (radius * radius);
+    let stride = WIN_W as usize;
+    let cr = rgb[0] as u32;
+    let cg = rgb[1] as u32;
+    let cb = rgb[2] as u32;
+
+    for y in y0..y1 {
+        let dy = (y as f32 + 0.5) - cy;
+        let dy2 = dy * dy;
+        let row = y * stride;
+        for x in x0..x1 {
+            let dx = (x as f32 + 0.5) - cx;
+            let d2 = (dx * dx + dy2) * inv_r2;
+            if d2 >= 1.0 {
+                continue;
+            }
+            let falloff = (1.0 - d2).powi(2);
+            let mut a_f = falloff * max_alpha * 255.0;
+            if let Some(cp) = clip {
+                let c = cp.coverage_u8(x as f32 + 0.5, y as f32 + 0.5) as f32 / 255.0;
+                if c <= 0.0 {
+                    continue;
+                }
+                a_f *= c;
+            }
+            let a = a_f.round() as u32;
+            if a == 0 {
+                continue;
+            }
+            let idx = (row + x) * 4;
+            let sr = (cr * a + 127) / 255;
+            let sg = (cg * a + 127) / 255;
+            let sb = (cb * a + 127) / 255;
+            blend_premul(&mut data[idx..idx + 4], sr, sg, sb, a);
+        }
+    }
 }
 
 fn draw_glow_dot(
