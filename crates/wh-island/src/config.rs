@@ -42,6 +42,7 @@ impl AccentMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IslandStyle {
+    LiquidGlass,
     AppleOled,
     SakuraAnime,
     CyberpunkNeon,
@@ -54,6 +55,7 @@ pub enum IslandStyle {
 impl IslandStyle {
     pub fn from_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
+            "liquid_glass" | "liquid" | "glass" => Self::LiquidGlass,
             "sakura_anime" | "sakura" | "anime" => Self::SakuraAnime,
             "cyberpunk_neon" | "cyberpunk" | "neon" => Self::CyberpunkNeon,
             "aurora_glass" | "aurora" => Self::AuroraGlass,
@@ -66,6 +68,10 @@ impl IslandStyle {
 
     pub fn is_light(self) -> bool {
         matches!(self, Self::FrostedLight)
+    }
+
+    pub fn is_liquid_glass(self) -> bool {
+        matches!(self, Self::LiquidGlass)
     }
 
     /// Returns `(body_top_rgb, body_bottom_rgb, rim_c1, rim_c2, rim_c3, rim_alpha_max, tab_fill, tab_border)`.
@@ -82,6 +88,16 @@ impl IslandStyle {
         [u8; 3],
     ) {
         match self {
+            Self::LiquidGlass => (
+                [22.0, 28.0, 44.0],
+                [10.0, 14.0, 26.0],
+                [215, 238, 255],
+                [135, 210, 255],
+                [224, 198, 255],
+                235.0,
+                [48, 62, 92],
+                [185, 224, 255],
+            ),
             Self::AppleOled => (
                 [4.0, 5.0, 8.0],
                 [11.0, 13.0, 20.0],

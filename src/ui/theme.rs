@@ -523,21 +523,21 @@ pub fn section_frame() -> Frame {
     section_frame_for(&Palette::dark())
 }
 
-/// Interactive DesignBookmark directory card frame with crisp hover elevation & hairline lift.
+/// Interactive Liquid-Glass card frame with plush rounding, hover elevation & hairline lift.
 #[allow(dead_code)]
 pub fn elevated_card(ui: &Ui, hovered: bool) -> Frame {
     let p = palette(ui.ctx());
     Frame::NONE
         .fill(if hovered { p.bg_card_hover } else { p.bg_card })
         .stroke(Stroke::new(
-            1.0_f32,
+            if hovered { 1.2_f32 } else { 1.0_f32 },
             if hovered {
                 p.border_strong
             } else {
                 p.border_subtle
             },
         ))
-        .corner_radius(CornerRadius::same(10))
+        .corner_radius(CornerRadius::same(14))
         .inner_margin(Margin::same(16))
 }
 

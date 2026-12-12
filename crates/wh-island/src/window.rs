@@ -423,10 +423,12 @@ impl IslandWindowState {
         }
 
         let (tw, th, tr, te) = self.target_dimensions(mode, &snap);
+        // Skiper / LiquidComponents / iOS-tuned asymmetric elastic spring:
+        // subtle organic bounce on expand (~4% settle), crisp zero-wobble snap on retract!
         let (stiff, damp) = if te > self.spring_expand.value || tw > self.spring_w.value {
-            (320.0, 30.0) // silky organic expand (~2% gentle settle, zero wobble)
+            (340.0, 26.5)
         } else {
-            (420.0, 39.0) // crisp retract
+            (430.0, 36.0)
         };
 
         let mut animating = false;

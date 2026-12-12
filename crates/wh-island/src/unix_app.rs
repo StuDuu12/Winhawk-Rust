@@ -220,10 +220,13 @@ impl eframe::App for UnixIslandApp {
             IslandMode::Expanded => (EXPANDED_W, EXPANDED_H, EXPANDED_R, 1.0),
         };
 
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.expanded = false;
+        }
         let (stiff, damp) = if te > self.spring_expand.value || tw > self.spring_w.value {
-            (320.0, 30.0)
+            (340.0, 26.5)
         } else {
-            (420.0, 39.0)
+            (430.0, 36.0)
         };
         let mut animating = false;
         animating |= self.spring_w.step(tw, stiff, damp, dt);

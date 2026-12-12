@@ -1543,14 +1543,29 @@ impl WindhawkApp {
         }
         let p = theme::palette(ctx);
         let mut dismiss_idx = None;
+        let now = Instant::now();
+
+        // Smooth Liquid-Island entrance animation (Skiper / SmoothUI / LiquidComponents style)
+        let newest_age = self
+            .toasts
+            .last()
+            .map(|t| now.duration_since(t.created_at).as_secs_f32())
+            .unwrap_or(1.0);
+        let enter_raw = (newest_age / 0.24).clamp(0.0, 1.0);
+        // Overshoot spring-like cubic curve
+        let enter_t = 1.0 - (1.0 - enter_raw).powi(3);
+        if enter_raw < 1.0 {
+            ctx.request_repaint();
+        }
+        let slide_y = -16.0 + 30.0 * enter_t;
 
         egui::Area::new(egui::Id::new("floating_toast_stack"))
-            .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-20.0, -20.0))
+            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, slide_y))
             .order(Order::Foreground)
             .interactable(true)
             .show(ctx, |ui| {
-                ui.set_max_width(380.0);
-                ui.vertical(|ui| {
+                ui.set_max_width(440.0);
+                ui.vertical_centered(|ui| {
                     ui.spacing_mut().item_spacing.y = 8.0;
 
                     for (i, toast) in self.toasts.iter().enumerate() {
@@ -1558,53 +1573,70 @@ impl WindhawkApp {
                             ToastLevel::Success => (p.success, p.success_soft, "✓"),
                             ToastLevel::Error => (p.danger, p.danger_soft, "✕"),
                             ToastLevel::Warning => (p.warning, p.warning_soft, "!"),
-                            ToastLevel::Info => (p.accent, p.accent_soft, "i"),
+                            ToastLevel::Info => (p.accent, p.accent_soft, "✦"),
+                        };
+
+                        let island_fill = if p.is_dark {
+                            Color32::from_rgba_unmultiplied(12, 15, 24, 242)
+                        } else {
+                            Color32::from_rgba_unmultiplied(248, 250, 254, 246)
+                        };
+                        let rim_col = if p.is_dark {
+                            Color32::from_rgba_unmultiplied(
+                                accent.r().saturating_add(45),
+                                accent.g().saturating_add(45),
+                                accent.b().saturating_add(45),
+                                120,
+                            )
+                        } else {
+                            p.border_strong
                         };
 
                         let card_resp = Frame::NONE
-                            .fill(p.bg_card)
-                            .stroke(Stroke::new(1.0_f32, p.border_strong))
-                            .corner_radius(CornerRadius::same(10))
+                            .fill(island_fill)
+                            .stroke(Stroke::new(1.25_f32, rim_col))
+                            .corner_radius(CornerRadius::same(22))
                             .inner_margin(Margin {
-                                left: 14,
+                                left: 12,
                                 right: 10,
-                                top: 9,
-                                bottom: 9,
+                                top: 8,
+                                bottom: 8,
                             })
                             .shadow(egui::epaint::Shadow {
-                                offset: [0, 6],
-                                blur: 18,
+                                offset: [0, 10],
+                                blur: 28,
                                 spread: 0,
                                 color: if p.is_dark {
-                                    Color32::from_black_alpha(135)
+                                    Color32::from_black_alpha(165)
                                 } else {
-                                    Color32::from_black_alpha(32)
+                                    Color32::from_black_alpha(38)
                                 },
                             })
                             .show(ui, |ui| {
                                 ui.set_min_width(240.0);
-                                ui.set_max_width(360.0);
+                                ui.set_max_width(420.0);
                                 ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    ui.spacing_mut().item_spacing.x = 10.0;
 
-                                    // Semantic icon pill
+                                    // Circular Liquid-Glass semantic badge
                                     let (icon_rect, _) =
-                                        ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
-                                    ui.painter().rect_filled(
-                                        icon_rect,
-                                        CornerRadius::same(6),
-                                        soft_bg,
+                                        ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
+                                    ui.painter().circle_filled(icon_rect.center(), 12.0, soft_bg);
+                                    ui.painter().circle_stroke(
+                                        icon_rect.center(),
+                                        12.0,
+                                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 110)),
                                     );
                                     ui.painter().text(
                                         icon_rect.center(),
                                         Align2::CENTER_CENTER,
                                         glyph,
-                                        FontId::new(11.5, theme::font_semibold()),
+                                        FontId::new(12.0, theme::font_semibold()),
                                         accent,
                                     );
 
                                     ui.vertical(|ui| {
-                                        ui.set_max_width(276.0);
+                                        ui.set_max_width(320.0);
                                         ui.add(
                                             egui::Label::new(
                                                 RichText::new(&toast.message)
@@ -1615,7 +1647,7 @@ impl WindhawkApp {
                                         );
                                     });
 
-                                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if ui
                                             .add(
                                                 egui::Button::new(
@@ -1625,7 +1657,7 @@ impl WindhawkApp {
                                                 )
                                                 .fill(Color32::TRANSPARENT)
                                                 .stroke(Stroke::NONE)
-                                                .corner_radius(CornerRadius::same(4))
+                                                .corner_radius(CornerRadius::same(10))
                                                 .min_size(Vec2::splat(20.0)),
                                             )
                                             .on_hover_cursor(CursorIcon::PointingHand)

@@ -77,9 +77,9 @@ impl DirtyRect {
     }
 
     pub fn from_pill(pill: PillRect) -> Self {
-        let pad_l = 24.0_f32; // covers concave top ears (up to 14px) + outer aura
+        let pad_l = 26.0_f32; // covers concave top ears (up to 18px) + outer aura
         let pad_t = 4.0_f32;
-        let pad_r = 24.0_f32;
+        let pad_r = 76.0_f32; // covers iOS 17 detached dual-activity satellite capsule + aura
         let pad_b = 18.0_f32;
         let x0 = (pill.x - pad_l).floor().clamp(0.0, WIN_W as f32) as u32;
         let y0 = (pill.y - pad_t).floor().clamp(0.0, WIN_H as f32) as u32;
@@ -397,14 +397,15 @@ impl IslandRenderer {
             }
         }
 
-        // 4. Apple-grade clean crossfade
+        // 4. Liquid Components / SmoothUI staggered crossfade choreography
         let collapsed_alpha = (1.0 - (state.expand_t / 0.28)).clamp(0.0, 1.0);
         if collapsed_alpha > 0.02 {
             match state.collapsed_mode {
                 IslandMode::Stealth => {} // Pure stealth bezel lip: blends seamlessly into top frame!
                 IslandMode::Idle => self.draw_idle_content(state, collapsed_alpha),
                 IslandMode::CompactMedia => {
-                    self.draw_compact_media_content(state, accent_rgb, collapsed_alpha)
+                    self.draw_compact_media_content(state, accent_rgb, collapsed_alpha);
+                    self.draw_dual_activity_satellite(state, style, collapsed_alpha);
                 }
                 IslandMode::ToastVolume => self.draw_volume_toast(state, collapsed_alpha),
                 IslandMode::ToastNotification => {
@@ -414,9 +415,10 @@ impl IslandRenderer {
             }
         }
 
-        let expanded_alpha = ((state.expand_t - 0.48) / 0.52).clamp(0.0, 1.0);
+        let raw_exp = ((state.expand_t - 0.36) / 0.64).clamp(0.0, 1.0);
+        let expanded_alpha = raw_exp * raw_exp * (3.0 - 2.0 * raw_exp); // smoothstep cubic ease
         if expanded_alpha > 0.02 {
-            let dy = (1.0 - expanded_alpha) * 8.0;
+            let dy = (1.0 - expanded_alpha) * 12.0;
             self.draw_expanded_content(state, accent_rgb, expanded_alpha, dy, clip_pill);
         }
 
@@ -599,6 +601,73 @@ impl IslandRenderer {
             let text_x = pill.x + pill.w - 22.0 - text_w;
             draw_glow_dot(self.pixmap.data_mut(), text_x - 14.0, cy, 4.8, dot_col, None);
             self.draw_text_sharp(tag, text_x, cy + 5.5, 15.5, true, [203, 213, 225, a(245)], None);
+        }
+    }
+
+    /// iOS 17 Figma "Minimal" Dual-Activity detached satellite capsule:
+    /// When music is playing AND a secondary activity (Pomodoro or unread notifications) is active,
+    /// floats a sleek circular liquid-glass capsule beside the main pill.
+    fn draw_dual_activity_satellite(
+        &mut self,
+        state: &RenderState<'_>,
+        style: IslandStyle,
+        alpha: f32,
+    ) {
+        let unread = state.snapshot.unread_notifications;
+        let pomo = state.pomodoro.running;
+        if !pomo && unread == 0 {
+            return;
+        }
+        let pill = state.pill;
+        let sat_d = (pill.h - 10.0).clamp(32.0, 44.0);
+        let sat_x = pill.x + pill.w + 10.0;
+        let sat_y = pill.y + (pill.h - sat_d) * 0.5;
+        if sat_x + sat_d + 4.0 > WIN_W as f32 {
+            return;
+        }
+        let sat_pill = PillRect {
+            x: sat_x,
+            y: sat_y,
+            w: sat_d,
+            h: sat_d,
+            r: sat_d * 0.5,
+        };
+        draw_anime_glass_pill(
+            self.pixmap.data_mut(),
+            sat_pill,
+            state.anim_time,
+            style,
+            NotchShape::FloatingPill,
+        );
+        let a = |v: u8| (v as f32 * alpha).round() as u8;
+        let cx = sat_x + sat_d * 0.5;
+        let cy = sat_y + sat_d * 0.5;
+        if pomo {
+            let pulse = 0.72 + 0.28 * (state.anim_time * 3.5).sin();
+            draw_glow_dot(
+                self.pixmap.data_mut(),
+                cx,
+                cy,
+                5.5 * pulse,
+                [255, 107, 157, a(255)],
+                None,
+            );
+        } else {
+            let txt = if unread > 9 {
+                "9+".to_string()
+            } else {
+                format!("{unread}")
+            };
+            let tw = self.measure_text(&txt, 14.0, true);
+            self.draw_text_sharp(
+                &txt,
+                cx - tw * 0.5,
+                cy + 5.0,
+                14.0,
+                true,
+                [255, 224, 240, a(255)],
+                None,
+            );
         }
     }
 
@@ -2519,22 +2588,33 @@ fn draw_anime_glass_pill(
     }
 
     let stride = WIN_W as usize;
-    let body_a = if style.is_light() {
+    let body_a = if style.is_liquid_glass() {
+        (174.0 + 28.0 * emerge).round() as u32
+    } else if style.is_light() {
         (212.0 + 34.0 * emerge).round() as u32
     } else {
         (218.0 + 35.0 * emerge).round() as u32
     };
     let rim_thickness = match style {
         IslandStyle::AppleOled | IslandStyle::MinimalStealth => 1.15_f32,
+        IslandStyle::LiquidGlass => 1.75_f32,
         _ => 1.55_f32,
     };
 
     for y in y0..y1 {
         let py = y as f32 + 0.5;
         let vt = ((py - top) / pill.h.max(1.0)).clamp(0.0, 1.0);
-        let br = (body_top[0] + (body_bot[0] - body_top[0]) * vt * emerge).clamp(0.0, 255.0) as u32;
-        let bg = (body_top[1] + (body_bot[1] - body_top[1]) * vt * emerge).clamp(0.0, 255.0) as u32;
-        let bb = (body_top[2] + (body_bot[2] - body_top[2]) * vt * emerge).clamp(0.0, 255.0) as u32;
+        // Liquid Glass top caustic specular sheen (subtle refractive highlight along upper curve)
+        let caustic = if style.is_liquid_glass() {
+            ((1.0 - vt * 2.8).max(0.0).powi(2)) * 42.0 * emerge
+        } else if !matches!(style, IslandStyle::MinimalStealth) {
+            ((1.0 - vt * 3.6).max(0.0).powi(2)) * 12.0 * emerge
+        } else {
+            0.0
+        };
+        let br = (body_top[0] + (body_bot[0] - body_top[0]) * vt * emerge + caustic).clamp(0.0, 255.0) as u32;
+        let bg = (body_top[1] + (body_bot[1] - body_top[1]) * vt * emerge + caustic * 1.08).clamp(0.0, 255.0) as u32;
+        let bb = (body_top[2] + (body_bot[2] - body_top[2]) * vt * emerge + caustic * 1.2).clamp(0.0, 255.0) as u32;
         let b_sr = (br * body_a + 127) / 255;
         let b_sg = (bg * body_a + 127) / 255;
         let b_sb = (bb * body_a + 127) / 255;

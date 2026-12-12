@@ -48,10 +48,11 @@ A pure-Rust, ultra-lightweight **Dynamic Island** overlay for Windows 11 with ta
 
 // ==WindhawkModSettings==
 /*
-- styleTheme: apple_oled
+- styleTheme: liquid_glass
   $name: Dynamic Island Visual Style
   $description: Choose the visual theme for the Dynamic Island (updates live immediately on Save!).
   $options:
+  - liquid_glass: Liquid Glass (iOS 26 Kính lỏng phản xạ ánh sáng)
   - apple_oled: Apple OLED Titanium (Đen nguyên khối sang trọng)
   - sakura_anime: Sakura Anime Starlight (Hồng Sakura - Tím - Xanh)
   - cyberpunk_neon: Cyberpunk Neon Pulse (Cyber Cyan - Hot Magenta)
