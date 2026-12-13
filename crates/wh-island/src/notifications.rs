@@ -1,5 +1,7 @@
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
+use std::hash::{Hash, Hasher};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,7 +14,7 @@ use windows::UI::Notifications::Management::{
     UserNotificationListener, UserNotificationListenerAccessStatus,
 };
 use windows::UI::Notifications::{KnownNotificationBindings, NotificationKinds};
-use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM};
+use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
@@ -24,9 +26,10 @@ use windows::Win32::UI::Accessibility::{
     UIA_TextControlTypeId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
-    SetWindowPos, ShowWindow, ShowWindowAsync, HWND_BOTTOM, SWP_HIDEWINDOW, SWP_NOACTIVATE,
-    SWP_NOSIZE, SW_HIDE,
+    EnumWindows, GetClassNameW, GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextW,
+    GetWindowThreadProcessId, IsWindowVisible, SetWindowPos, ShowWindow, ShowWindowAsync,
+    GWL_EXSTYLE, GWL_STYLE, HWND_BOTTOM, SM_CXSCREEN, SM_CYSCREEN, SWP_HIDEWINDOW, SWP_NOACTIVATE,
+    SWP_NOSIZE, SW_HIDE, WS_CAPTION, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
 use crate::state::{now_ms, SharedIslandState};
@@ -135,15 +138,15 @@ fn run_notifications_loop(state: &SharedIslandState, stop_flag: &Arc<AtomicBool>
     let mut seeded_existing = false;
     let mut dedup = NotificationDeduplicator::new();
 
-    // Start tailing engine.log & Windows wpndatabase.db-wal from current end-of-file so historical
-    // items don't spam toasts on startup.
-    let mut engine_log_offset: u64 = fs::metadata(ENGINE_LOG_PATH).map(|m| m.len()).unwrap_or(0);
+    // Seed seen_wal_hashes from existing wpndatabase.db + wpndatabase.db-wal so SQLite page rewrites
+    // or WAL checkpoints NEVER replay old/historical notifications as phantom alerts!
     let wpn_wal_path = wpn_database_wal_path();
     let mut wpn_wal_offset: u64 = wpn_wal_path
         .as_deref()
         .and_then(|p| fs::metadata(p).ok())
         .map(|m| m.len())
         .unwrap_or(0);
+    let mut seen_wal_hashes: HashSet<u64> = seed_existing_wpn_hashes();
     let mut last_origin_mtime: Option<SystemTime> = fs::metadata(ORIGIN_SYNC_PATH)
         .and_then(|m| m.modified())
         .ok();
@@ -163,27 +166,36 @@ fn run_notifications_loop(state: &SharedIslandState, stop_flag: &Arc<AtomicBool>
             .unwrap_or((true, true));
 
         if enabled {
-            // Ultra-fast 80ms poll: capture & immediately suppress native ShellExperienceHost/ShellHost
-            // toast popups BEFORE their bottom-right slide-in animation becomes visible!
+            // Ultra-fast 80ms poll: capture & immediately suppress native Windows + app bottom-right
+            // toast popups BEFORE their slide-in animation becomes visible!
             if let Some(ref uia_client) = uia {
                 poll_shell_toast_windows(state, uia_client, replace_win_toasts, &mut dedup);
             }
 
-            // Fast ~240ms poll: tail Windows WPN SQLite WAL (`wpndatabase.db-wal`) to capture 100%
-            // of ALL Windows 10/11 notifications (including unpackaged apps, Chrome, Zalo, Antigravity,
-            // Power, Security, Store) even when UserNotificationListener denies access!
+            // Fast ~240ms poll: tail Windows WPN SQLite WAL (`wpndatabase.db-wal`) with persistent
+            // content-hash deduplication so ONLY genuinely brand-new Windows notifications fire!
             if tick % 3 == 0 {
                 if let Some(ref wal_p) = wpn_wal_path {
-                    poll_wpn_wal_notifications(state, wal_p, &mut wpn_wal_offset, &mut dedup);
+                    let got_new = poll_wpn_wal_notifications(
+                        state,
+                        wal_p,
+                        &mut wpn_wal_offset,
+                        &mut seen_wal_hashes,
+                        &mut dedup,
+                    );
+                    if got_new && replace_win_toasts {
+                        if let Some(ref uia_client) = uia {
+                            poll_shell_toast_windows(state, uia_client, true, &mut dedup);
+                        }
+                    }
                 }
             }
 
-            // Slower ~1.2s poll: WinRT UserNotificationListener + Windhawk Rust log/sync watchers.
+            // Slower ~1.2s poll: WinRT UserNotificationListener + actual Origin mod updates.
             if tick % 15 == 0 {
                 if let Some(ref l) = listener {
                     poll_winrt_notifications(state, l, &mut seen_ids, &mut seeded_existing, &mut dedup);
                 }
-                poll_engine_log(state, &mut engine_log_offset, &mut dedup);
                 poll_origin_sync(
                     state,
                     &mut last_origin_mtime,
@@ -278,37 +290,46 @@ fn poll_shell_toast_windows(
     }
 }
 
+fn is_custom_toast_app_exe(exe_lower: &str) -> bool {
+    matches!(
+        exe_lower,
+        "zalo.exe"
+            | "telegram.exe"
+            | "discord.exe"
+            | "slack.exe"
+            | "ms-teams.exe"
+            | "teams.exe"
+            | "chrome.exe"
+            | "msedge.exe"
+            | "brave.exe"
+            | "opera.exe"
+            | "vivaldi.exe"
+            | "firefox.exe"
+            | "steamwebhelper.exe"
+    )
+}
+
 fn find_visible_windows_toast_hwnds() -> Vec<HWND> {
+    struct EnumCtx {
+        found: Vec<HWND>,
+        scr_w: i32,
+        scr_h: i32,
+    }
+
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         if !IsWindowVisible(hwnd).as_bool() {
             return BOOL(1);
         }
 
-        let mut class_buf = [0u16; 64];
-        let class_len = GetClassNameW(hwnd, &mut class_buf);
-        if class_len <= 0 {
-            return BOOL(1);
-        }
-        let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
-        if class_name != "Windows.UI.Core.CoreWindow" {
-            return BOOL(1);
-        }
+        let ctx = &mut *(lparam.0 as *mut EnumCtx);
 
-        let mut title_buf = [0u16; 128];
-        let title_len = GetWindowTextW(hwnd, &mut title_buf);
-        if title_len <= 0 {
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_err() {
             return BOOL(1);
         }
-        let title = String::from_utf16_lossy(&title_buf[..title_len as usize]);
-        let title_lower = title.trim().to_ascii_lowercase();
-        let is_toast_title = title_lower == "new notification"
-            || title_lower == "thông báo mới"
-            || title_lower.contains("new notification")
-            || title_lower.contains("thông báo mới")
-            || title_lower == "notification"
-            || title_lower == "windows notification";
-
-        if !is_toast_title {
+        let w = rect.right - rect.left;
+        let h = rect.bottom - rect.top;
+        if w < 180 || h < 45 || w > 580 || h > 420 {
             return BOOL(1);
         }
 
@@ -317,23 +338,76 @@ fn find_visible_windows_toast_hwnds() -> Vec<HWND> {
         if pid == 0 {
             return BOOL(1);
         }
-        if let Some(exe) = query_process_exe_name(pid) {
-            if exe.eq_ignore_ascii_case("shellexperiencehost.exe")
-                || exe.eq_ignore_ascii_case("shellhost.exe")
-            {
-                let list = &mut *(lparam.0 as *mut Vec<HWND>);
-                list.push(hwnd);
+        let Some(exe) = query_process_exe_name(pid) else {
+            return BOOL(1);
+        };
+        let exe_lower = exe.to_ascii_lowercase();
+
+        let near_bottom_right =
+            rect.right >= ctx.scr_w - 80 && rect.bottom >= ctx.scr_h - 180 && rect.top >= ctx.scr_h / 2;
+
+        // 1. Native Windows 10/11 ShellExperienceHost / ShellHost toast popups (any language/title)
+        if exe_lower == "shellexperiencehost.exe" || exe_lower == "shellhost.exe" {
+            let mut class_buf = [0u16; 64];
+            let class_len = GetClassNameW(hwnd, &mut class_buf);
+            if class_len <= 0 {
+                return BOOL(1);
+            }
+            let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
+            if class_name != "Windows.UI.Core.CoreWindow" {
+                return BOOL(1);
+            }
+
+            let mut title_buf = [0u16; 128];
+            let title_len = GetWindowTextW(hwnd, &mut title_buf);
+            let title_lower = if title_len > 0 {
+                String::from_utf16_lossy(&title_buf[..title_len as usize])
+                    .trim()
+                    .to_ascii_lowercase()
+            } else {
+                String::new()
+            };
+            let is_toast_title = title_lower.contains("new notification")
+                || title_lower.contains("thông báo mới")
+                || title_lower == "notification"
+                || title_lower == "windows notification";
+            // Exclude Start Menu / Action Center / Quick Settings / Calendar (all > 420px tall or named)
+            let is_shell_flyout = title_lower.contains("start")
+                || title_lower.contains("quick settings")
+                || title_lower.contains("notification center")
+                || title_lower.contains("control center")
+                || title_lower.contains("search");
+
+            if is_toast_title || (near_bottom_right && !is_shell_flyout && h <= 360) {
+                ctx.found.push(hwnd);
+            }
+            return BOOL(1);
+        }
+
+        // 2. Custom bottom-right notification popups from desktop apps (Zalo, Chrome, Edge, Discord, Telegram, etc.)
+        if near_bottom_right && h <= 240 && w <= 480 && is_custom_toast_app_exe(&exe_lower) {
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            let is_borderless_popup = (style & WS_CAPTION.0) != WS_CAPTION.0;
+            let is_floating =
+                (ex_style & WS_EX_TOPMOST.0) != 0 || (ex_style & WS_EX_TOOLWINDOW.0) != 0;
+            if is_borderless_popup && is_floating {
+                ctx.found.push(hwnd);
             }
         }
 
         BOOL(1)
     }
 
-    let mut found: Vec<HWND> = Vec::new();
+    let mut ctx = EnumCtx {
+        found: Vec::new(),
+        scr_w: unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(1280),
+        scr_h: unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(720),
+    };
     unsafe {
-        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut found as *mut Vec<HWND> as isize));
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut EnumCtx as isize));
     }
-    found
+    ctx.found
 }
 
 fn query_process_exe_name(pid: u32) -> Option<String> {
@@ -424,26 +498,64 @@ fn wpn_database_wal_path() -> Option<std::path::PathBuf> {
     )
 }
 
+fn hash_toast_content(app: &str, title: &str, body: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    app.trim().to_ascii_lowercase().hash(&mut h);
+    title.trim().to_ascii_lowercase().hash(&mut h);
+    body.trim().to_ascii_lowercase().hash(&mut h);
+    h.finish()
+}
+
+fn scan_file_toast_hashes(path: &Path, out: &mut HashSet<u64>) {
+    let Ok(bytes) = fs::read(path) else {
+        return;
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let mut cursor = 0usize;
+    while let Some(rel_start) = text[cursor..].find("<toast") {
+        let abs_start = cursor + rel_start;
+        let Some(rel_end) = text[abs_start..].find("</toast>") else {
+            break;
+        };
+        let abs_end = abs_start + rel_end + "</toast>".len();
+        if let Some((app, title, body)) = parse_wpn_toast_xml(&text[abs_start..abs_end]) {
+            out.insert(hash_toast_content(&app, &title, &body));
+        }
+        cursor = abs_end;
+    }
+}
+
+fn seed_existing_wpn_hashes() -> HashSet<u64> {
+    let mut hashes = HashSet::with_capacity(256);
+    if let Some(wal) = wpn_database_wal_path() {
+        scan_file_toast_hashes(&wal, &mut hashes);
+        let db = wal.with_file_name("wpndatabase.db");
+        scan_file_toast_hashes(&db, &mut hashes);
+    }
+    hashes
+}
+
 /// Pure-Rust zero-dependency tailer of Windows Notification Platform's `wpndatabase.db-wal`.
-/// Every Windows 10/11 toast notification is appended here as UTF-8 `<toast>...</toast>` XML.
+/// Uses persistent `seen_hashes` so SQLite page rewrites / WAL checkpoints NEVER replay old toasts!
 fn poll_wpn_wal_notifications(
     state: &SharedIslandState,
     wal_path: &Path,
     offset: &mut u64,
+    seen_hashes: &mut HashSet<u64>,
     dedup: &mut NotificationDeduplicator,
-) {
+) -> bool {
     let Ok(meta) = fs::metadata(wal_path) else {
-        return;
+        return false;
     };
     let len = meta.len();
     if len == *offset {
-        return;
+        return false;
     }
-    // WAL checkpointed/reset to a smaller size -> scan from 0 (bounded to last 128 KB).
+    // WAL checkpointed/truncated by Windows -> advance cursor cleanly WITHOUT replaying old pages!
     if len < *offset {
-        *offset = len.saturating_sub(128 * 1024);
+        *offset = len;
+        return false;
     }
-    // Cap single read chunk to 256 KB so RAM stays tiny.
     let read_start = if len.saturating_sub(*offset) > 256 * 1024 {
         len.saturating_sub(256 * 1024)
     } else {
@@ -451,15 +563,15 @@ fn poll_wpn_wal_notifications(
     };
 
     let Ok(mut file) = File::open(wal_path) else {
-        return;
+        return false;
     };
     if file.seek(SeekFrom::Start(read_start)).is_err() {
-        return;
+        return false;
     }
     let to_read = (len - read_start) as usize;
     let mut buf = vec![0u8; to_read];
     if file.read(&mut buf).unwrap_or(0) == 0 {
-        return;
+        return false;
     }
     *offset = len;
 
@@ -479,14 +591,26 @@ fn poll_wpn_wal_notifications(
         cursor = abs_end;
     }
 
+    let mut emitted_any = false;
     for (app, title, body) in found_toasts {
+        let h = hash_toast_content(&app, &title, &body);
+        if !seen_hashes.insert(h) {
+            // Already seen in wpndatabase.db or earlier WAL frame -> skip SQLite page rewrite replay!
+            continue;
+        }
+        if seen_hashes.len() > 2048 {
+            seen_hashes.clear();
+            seen_hashes.insert(h);
+        }
         if dedup.should_accept(&app, &title, &body, now_ms()) {
             let accent = semantic_notification_accent(&app, &title, &body);
             if let Ok(mut snap) = state.write() {
                 snap.push_notification(app, title, body, accent, TOAST_TTL_MS);
             }
+            emitted_any = true;
         }
     }
+    emitted_any
 }
 
 fn parse_wpn_toast_xml(xml: &str) -> Option<(String, String, String)> {
