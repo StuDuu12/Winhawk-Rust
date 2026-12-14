@@ -17,9 +17,9 @@ pub const WIN_W: u32 = 720;
 pub const WIN_H: u32 = 340;
 pub const SHADOW_PAD: f32 = 30.0;
 
-pub const STEALTH_W: f32 = 112.0;
-pub const STEALTH_H: f32 = 6.0;
-pub const STEALTH_R: f32 = 3.0;
+pub const STEALTH_W: f32 = 84.0;
+pub const STEALTH_H: f32 = 12.0;
+pub const STEALTH_R: f32 = 6.0;
 
 pub const IDLE_W: f32 = 240.0;
 pub const IDLE_H: f32 = 38.0;
@@ -424,7 +424,7 @@ impl IslandRenderer {
         let collapsed_alpha = (1.0 - (state.expand_t / 0.28)).clamp(0.0, 1.0);
         if collapsed_alpha > 0.02 {
             match state.collapsed_mode {
-                IslandMode::Stealth => {} // Pure stealth bezel lip: blends seamlessly into top frame!
+                IslandMode::Stealth => self.draw_stealth_handle(state, style, collapsed_alpha),
                 IslandMode::Idle => self.draw_idle_content(state, collapsed_alpha),
                 IslandMode::CompactMedia => {
                     self.draw_compact_media_content(state, accent_rgb, collapsed_alpha);
@@ -471,6 +471,72 @@ impl IslandRenderer {
                     self.cached_thumb_pixmap = Some(pm);
                 }
             }
+        }
+    }
+
+    /// Minimal top-edge pull-tab handle (`84×12 px`, flush at `y = 0`):
+    /// takes almost zero space while giving a clear, clickable/hoverable Apple Home-Bar trigger.
+    fn draw_stealth_handle(&mut self, state: &RenderState<'_>, style: IslandStyle, alpha: f32) {
+        let pill = state.pill;
+        let is_light = style.is_light();
+        let (_, _, rim1, rim2, _, _, _, _) = style.visual_tokens();
+        let hovered = state.hovered_action == Some(HitAction::ToggleExpand);
+        let boost = if hovered { 0.45 + 0.55 * state.hover_glow } else { 0.0 };
+
+        // Subtle hairline bottom border so the 12px edge lip is gently visible on any wallpaper
+        let rim_a = ((72.0 + 110.0 * boost) * alpha).round() as u8;
+        draw_card_box(
+            self.pixmap.data_mut(),
+            pill.x,
+            pill.y,
+            pill.w,
+            pill.h,
+            pill.r,
+            [0, 0, 0, 0],
+            [rim2[0], rim2[1], rim2[2], rim_a],
+            None,
+        );
+
+        // Centered Apple-style pull-tab bar (`36×3.2 px`)
+        let bar_w = 34.0 + 6.0 * boost;
+        let bar_h = 3.2;
+        let bx = pill.x + (pill.w - bar_w) * 0.5;
+        let by = pill.y + (pill.h - bar_h) * 0.5 + 0.5;
+        let bar_a = ((148.0 + 104.0 * boost) * alpha).round() as u8;
+        let bar_col = if is_light {
+            [30, 41, 59, bar_a]
+        } else if hovered {
+            [
+                rim1[0].saturating_add(40),
+                rim1[1].saturating_add(40),
+                rim1[2].saturating_add(40),
+                bar_a,
+            ]
+        } else {
+            [226, 232, 240, bar_a]
+        };
+        fill_rrect_solid(
+            self.pixmap.data_mut(),
+            bx,
+            by,
+            bar_w,
+            bar_h,
+            bar_h * 0.5,
+            bar_col,
+            None,
+        );
+
+        // Tiny glowing indicator dot on the right side if unread notifications exist
+        if state.snapshot.unread_notifications > 0 {
+            let pulse = 0.72 + 0.28 * (state.anim_time * 3.0).sin();
+            draw_glow_dot(
+                self.pixmap.data_mut(),
+                pill.x + pill.w - 11.0,
+                pill.y + pill.h * 0.5 + 0.5,
+                2.5 * pulse,
+                [56, 189, 248, (240.0 * alpha).round() as u8],
+                None,
+            );
         }
     }
 
