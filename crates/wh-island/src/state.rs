@@ -199,6 +199,8 @@ pub struct IslandSettings {
     pub idle_mode: String,
     pub style_theme: String,
     pub notch_shape: String,
+    pub dock_position: String,
+    pub media_display_mode: String,
 }
 
 impl Default for IslandSettings {
@@ -217,8 +219,10 @@ impl Default for IslandSettings {
             offset_y: 0,
             accent_mode: "album".to_string(),
             idle_mode: "stealth".to_string(),
-            style_theme: "apple_oled".to_string(),
+            style_theme: "liquid_glass".to_string(),
             notch_shape: "macbook_notch".to_string(),
+            dock_position: "top_center".to_string(),
+            media_display_mode: "auto_peek".to_string(),
         }
     }
 }

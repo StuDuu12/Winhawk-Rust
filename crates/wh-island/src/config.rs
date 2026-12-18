@@ -190,6 +190,46 @@ impl NotchShape {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DockPosition {
+    TopCenter,
+    BottomCenter,
+    TopRight,
+    BottomRight,
+}
+
+impl DockPosition {
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "bottom_center" | "bottom" | "taskbar" => Self::BottomCenter,
+            "top_right" | "right" => Self::TopRight,
+            "bottom_right" | "tray" => Self::BottomRight,
+            _ => Self::TopCenter,
+        }
+    }
+
+    pub fn is_bottom(self) -> bool {
+        matches!(self, Self::BottomCenter | Self::BottomRight)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaDisplayMode {
+    AutoPeek,
+    UltraCompact,
+    FullCompact,
+}
+
+impl MediaDisplayMode {
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "ultra_compact" | "mini" | "iphone" => Self::UltraCompact,
+            "full_compact" | "always" | "full" => Self::FullCompact,
+            _ => Self::AutoPeek,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdleMode {
     StealthBezel,
     ClockAndStatus,
@@ -254,6 +294,16 @@ pub fn load_settings_from_registry() -> IslandSettings {
     if let Ok(s) = key.get_value::<String, _>("notchShape") {
         if !s.trim().is_empty() {
             cfg.notch_shape = s.trim().to_string();
+        }
+    }
+    if let Ok(s) = key.get_value::<String, _>("dockPosition") {
+        if !s.trim().is_empty() {
+            cfg.dock_position = s.trim().to_string();
+        }
+    }
+    if let Ok(s) = key.get_value::<String, _>("mediaDisplayMode") {
+        if !s.trim().is_empty() {
+            cfg.media_display_mode = s.trim().to_string();
         }
     }
 
@@ -357,5 +407,7 @@ pub fn load_settings_from_unix_json() -> IslandSettings {
     cfg.idle_mode = get_str("idleMode", &cfg.idle_mode);
     cfg.style_theme = get_str("styleTheme", &cfg.style_theme);
     cfg.notch_shape = get_str("notchShape", &cfg.notch_shape);
+    cfg.dock_position = get_str("dockPosition", &cfg.dock_position);
+    cfg.media_display_mode = get_str("mediaDisplayMode", &cfg.media_display_mode);
     cfg
 }

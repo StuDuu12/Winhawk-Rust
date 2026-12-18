@@ -48,6 +48,21 @@ A pure-Rust, ultra-lightweight **Dynamic Island** overlay for Windows 11 with ta
 
 // ==WindhawkModSettings==
 /*
+- dockPosition: top_center
+  $name: Dynamic Island Position (Vị trí hiển thị)
+  $description: Choose where the Dynamic Island docks (Bottom Center above Taskbar never overlaps browser tabs!).
+  $options:
+  - top_center: Top Center (Mép trên giữa - kiểu MacBook/iPhone)
+  - bottom_center: Bottom Center (Đáy giữa ngay trên Taskbar - không đè tab trình duyệt)
+  - top_right: Top Right (Góc trên bên phải)
+  - bottom_right: Bottom Right (Góc dưới bên phải trên khay hệ thống)
+- mediaDisplayMode: auto_peek
+  $name: Media Compact Mode (Chế độ hiện khi nghe nhạc)
+  $description: Auto-Peek shows track info for 3.5s on song change then tucks into a tiny edge handle with micro equalizer so browser tabs stay 100% clear!
+  $options:
+  - auto_peek: Auto-Peek 3.5s (Đổi bài mới hiện 3.5s rồi thu thành thanh mảnh 96x10px)
+  - ultra_compact: Ultra-Compact iPhone Capsule (Viên siêu nhỏ 164x30px chỉ bìa + sóng nhạc)
+  - full_compact: Full Compact Bar (Luôn hiện thanh nhạc đầy đủ 340x48px)
 - styleTheme: liquid_glass
   $name: Dynamic Island Visual Style
   $description: Choose the visual theme for the Dynamic Island (updates live immediately on Save!).

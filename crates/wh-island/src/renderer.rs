@@ -9,7 +9,7 @@ use tiny_skia::{
     Stroke, Transform,
 };
 
-use crate::config::{AccentMode, IdleMode, IslandStyle, NotchShape};
+use crate::config::{AccentMode, DockPosition, IdleMode, IslandStyle, NotchShape};
 use crate::pomodoro::PomodoroTimer;
 use crate::state::{now_ms, IslandSnapshot, MediaPlaybackStatus};
 
@@ -17,9 +17,9 @@ pub const WIN_W: u32 = 720;
 pub const WIN_H: u32 = 340;
 pub const SHADOW_PAD: f32 = 30.0;
 
-pub const STEALTH_W: f32 = 84.0;
-pub const STEALTH_H: f32 = 12.0;
-pub const STEALTH_R: f32 = 6.0;
+pub const STEALTH_W: f32 = 96.0;
+pub const STEALTH_H: f32 = 10.0;
+pub const STEALTH_R: f32 = 5.0;
 
 pub const IDLE_W: f32 = 240.0;
 pub const IDLE_H: f32 = 38.0;
@@ -363,7 +363,12 @@ impl IslandRenderer {
         let accent_rgb = accent_mode.resolve_rgb(state.snapshot.media.accent_color);
 
         let style = IslandStyle::from_str(&state.snapshot.settings.style_theme);
-        let shape = NotchShape::from_str(&state.snapshot.settings.notch_shape);
+        let dock = DockPosition::from_str(&state.snapshot.settings.dock_position);
+        let shape = if dock.is_bottom() {
+            NotchShape::FloatingPill
+        } else {
+            NotchShape::from_str(&state.snapshot.settings.notch_shape)
+        };
 
         // 1. Soft Apple drop shadow
         draw_fast_anime_shadow(self.pixmap.data_mut(), state.pill, state.anim_time);
@@ -424,11 +429,12 @@ impl IslandRenderer {
         let collapsed_alpha = (1.0 - (state.expand_t / 0.28)).clamp(0.0, 1.0);
         if collapsed_alpha > 0.02 {
             match state.collapsed_mode {
-                IslandMode::Stealth => self.draw_stealth_handle(state, style, collapsed_alpha),
+                IslandMode::Stealth => {
+                    self.draw_stealth_handle(state, style, accent_rgb, collapsed_alpha)
+                }
                 IslandMode::Idle => self.draw_idle_content(state, collapsed_alpha),
                 IslandMode::CompactMedia => {
                     self.draw_compact_media_content(state, accent_rgb, collapsed_alpha);
-                    self.draw_dual_activity_satellite(state, style, collapsed_alpha);
                 }
                 IslandMode::ToastVolume => self.draw_volume_toast(state, collapsed_alpha),
                 IslandMode::ToastNotification => {
@@ -474,16 +480,23 @@ impl IslandRenderer {
         }
     }
 
-    /// Minimal top-edge pull-tab handle (`84×12 px`, flush at `y = 0`):
-    /// takes almost zero space while giving a clear, clickable/hoverable Apple Home-Bar trigger.
-    fn draw_stealth_handle(&mut self, state: &RenderState<'_>, style: IslandStyle, alpha: f32) {
+    /// Minimal top/bottom edge pull-tab handle (`96×10 px`):
+    /// takes almost zero space while giving a clear clickable/hoverable Apple Home-Bar trigger,
+    /// plus 5 animated micro-equalizer bars when music is playing in background!
+    fn draw_stealth_handle(
+        &mut self,
+        state: &RenderState<'_>,
+        style: IslandStyle,
+        accent: [u8; 3],
+        alpha: f32,
+    ) {
         let pill = state.pill;
         let is_light = style.is_light();
         let (_, _, rim1, rim2, _, _, _, _) = style.visual_tokens();
         let hovered = state.hovered_action == Some(HitAction::ToggleExpand);
         let boost = if hovered { 0.45 + 0.55 * state.hover_glow } else { 0.0 };
 
-        // Subtle hairline bottom border so the 12px edge lip is gently visible on any wallpaper
+        // Subtle hairline border so the 10px edge lip is gently visible on any wallpaper
         let rim_a = ((72.0 + 110.0 * boost) * alpha).round() as u8;
         draw_card_box(
             self.pixmap.data_mut(),
@@ -497,34 +510,69 @@ impl IslandRenderer {
             None,
         );
 
-        // Centered Apple-style pull-tab bar (`36×3.2 px`)
-        let bar_w = 34.0 + 6.0 * boost;
-        let bar_h = 3.2;
-        let bx = pill.x + (pill.w - bar_w) * 0.5;
-        let by = pill.y + (pill.h - bar_h) * 0.5 + 0.5;
-        let bar_a = ((148.0 + 104.0 * boost) * alpha).round() as u8;
-        let bar_col = if is_light {
-            [30, 41, 59, bar_a]
-        } else if hovered {
-            [
-                rim1[0].saturating_add(40),
-                rim1[1].saturating_add(40),
-                rim1[2].saturating_add(40),
-                bar_a,
-            ]
+        let playing = state.snapshot.media.active
+            && state.snapshot.media.status == MediaPlaybackStatus::Playing
+            && !state.snapshot.adblock.spotify_ad_muted;
+        let cy = pill.y + pill.h * 0.5;
+
+        if playing {
+            // 5 micro-equalizer bars pulsing smoothly inside the 96x10 edge handle
+            let start_x = pill.x + (pill.w - 22.0) * 0.5;
+            for i in 0..5 {
+                let fi = i as f32;
+                let s = 0.5 + 0.5 * (state.eq_phase * 2.6 + fi * 1.15).sin();
+                let bh = (2.6 + s * 4.2).min(pill.h - 2.6);
+                let col = if style == IslandStyle::MinimalStealth {
+                    [236, 240, 246, (235.0 * alpha).round() as u8]
+                } else {
+                    [
+                        accent[0].saturating_add(45),
+                        accent[1].saturating_add(45),
+                        accent[2].saturating_add(45),
+                        (245.0 * alpha).round() as u8,
+                    ]
+                };
+                fill_rrect_solid(
+                    self.pixmap.data_mut(),
+                    start_x + fi * 4.8,
+                    cy - bh * 0.5,
+                    2.2,
+                    bh,
+                    1.1,
+                    col,
+                    None,
+                );
+            }
         } else {
-            [226, 232, 240, bar_a]
-        };
-        fill_rrect_solid(
-            self.pixmap.data_mut(),
-            bx,
-            by,
-            bar_w,
-            bar_h,
-            bar_h * 0.5,
-            bar_col,
-            None,
-        );
+            // Centered Apple-style pull-tab bar (`34×3.0 px`)
+            let bar_w = 34.0 + 6.0 * boost;
+            let bar_h = 3.0;
+            let bx = pill.x + (pill.w - bar_w) * 0.5;
+            let by = cy - bar_h * 0.5;
+            let bar_a = ((148.0 + 104.0 * boost) * alpha).round() as u8;
+            let bar_col = if is_light {
+                [30, 41, 59, bar_a]
+            } else if hovered {
+                [
+                    rim1[0].saturating_add(40),
+                    rim1[1].saturating_add(40),
+                    rim1[2].saturating_add(40),
+                    bar_a,
+                ]
+            } else {
+                [226, 232, 240, bar_a]
+            };
+            fill_rrect_solid(
+                self.pixmap.data_mut(),
+                bx,
+                by,
+                bar_w,
+                bar_h,
+                bar_h * 0.5,
+                bar_col,
+                None,
+            );
+        }
 
         // Tiny glowing indicator dot on the right side if unread notifications exist
         if state.snapshot.unread_notifications > 0 {
@@ -532,8 +580,8 @@ impl IslandRenderer {
             draw_glow_dot(
                 self.pixmap.data_mut(),
                 pill.x + pill.w - 11.0,
-                pill.y + pill.h * 0.5 + 0.5,
-                2.5 * pulse,
+                cy,
+                2.4 * pulse,
                 [56, 189, 248, (240.0 * alpha).round() as u8],
                 None,
             );
@@ -768,67 +816,75 @@ impl IslandRenderer {
         let is_light = style.is_light();
         let (_, _, grad_c1, grad_c2, grad_c3, _, _, _) = style.visual_tokens();
 
-        // Optical concentricity (outer r = 24, padding = 7 -> inner r = 17):
-        // 34x34 crisp circular/squircle album art that hugs the pill curve cleanly with zero clipping!
-        let art_size = (pill.h - 14.0).clamp(28.0, 36.0);
-        let art_r = (pill.r - 7.0).clamp(10.0, art_size * 0.5);
-        let art_x = pill.x + 7.0;
+        // Optical concentricity: hugs the pill curve cleanly with zero clipping!
+        let ultra_compact = pill.w < 210.0;
+        let pad = if ultra_compact { 4.0 } else { 7.0 };
+        let art_size = (pill.h - pad * 2.0).clamp(20.0, 36.0);
+        let art_r = (pill.r - pad).clamp(8.0, art_size * 0.5);
+        let art_x = pill.x + pad;
         let art_y = cy - art_size * 0.5;
         // Soft radial album-art aura behind the compact artwork
         draw_radial_ambient_glow(
             self.pixmap.data_mut(),
             art_x + art_size * 0.5,
             cy,
-            46.0,
+            if ultra_compact { 30.0 } else { 46.0 },
             accent,
             if is_light { 0.14 * alpha } else { 0.24 * alpha },
             Some(pill),
         );
         self.draw_album_art(art_x, art_y, art_size, art_r, accent, alpha, None);
 
-        let title_x = art_x + art_size + 11.0;
-        let eq_block_w = 48.0;
-        let max_title_w = (pill.x + pill.w - eq_block_w - title_x - 8.0).max(70.0);
-        let title_col = if is_light {
-            [15, 23, 42, a(255)]
-        } else {
-            [252, 253, 255, a(255)]
-        };
-        let artist_col = if is_light {
-            [71, 85, 105, a(240)]
-        } else {
-            [203, 213, 225, a(235)]
-        };
-
-        if state.snapshot.adblock.spotify_ad_muted || state.snapshot.adblock.youtube_ad_active {
-            self.draw_text_sharp(
-                "Ad Muted ✓",
-                title_x,
-                cy + 5.5,
-                15.0,
-                true,
-                [74, 222, 128, a(255)],
-                None,
-            );
-        } else {
-            let raw_title = if state.snapshot.media.title.is_empty() {
-                "Now Playing"
+        if !ultra_compact {
+            let title_x = art_x + art_size + 11.0;
+            let eq_block_w = 48.0;
+            let max_title_w = (pill.x + pill.w - eq_block_w - title_x - 8.0).max(70.0);
+            let title_col = if is_light {
+                [15, 23, 42, a(255)]
             } else {
-                state.snapshot.media.title.as_str()
+                [252, 253, 255, a(255)]
             };
-            let title = self.truncate_text(raw_title, 14.8, true, max_title_w);
-            if state.snapshot.media.artist.is_empty() {
-                self.draw_text_sharp(&title, title_x, cy + 5.5, 14.8, true, title_col, None);
+            let artist_col = if is_light {
+                [71, 85, 105, a(240)]
             } else {
-                self.draw_text_sharp(&title, title_x, cy - 2.2, 14.8, true, title_col, None);
-                let artist =
-                    self.truncate_text(&state.snapshot.media.artist, 11.8, false, max_title_w);
-                self.draw_text_sharp(&artist, title_x, cy + 12.6, 11.8, false, artist_col, None);
+                [203, 213, 225, a(235)]
+            };
+
+            if state.snapshot.adblock.spotify_ad_muted || state.snapshot.adblock.youtube_ad_active {
+                self.draw_text_sharp(
+                    "Ad Muted ✓",
+                    title_x,
+                    cy + 5.5,
+                    15.0,
+                    true,
+                    [74, 222, 128, a(255)],
+                    None,
+                );
+            } else {
+                let raw_title = if state.snapshot.media.title.is_empty() {
+                    "Now Playing"
+                } else {
+                    state.snapshot.media.title.as_str()
+                };
+                let title = self.truncate_text(raw_title, 14.8, true, max_title_w);
+                if state.snapshot.media.artist.is_empty() {
+                    self.draw_text_sharp(&title, title_x, cy + 5.5, 14.8, true, title_col, None);
+                } else {
+                    self.draw_text_sharp(&title, title_x, cy - 2.2, 14.8, true, title_col, None);
+                    let artist =
+                        self.truncate_text(&state.snapshot.media.artist, 11.8, false, max_title_w);
+                    self.draw_text_sharp(&artist, title_x, cy + 12.6, 11.8, false, artist_col, None);
+                }
             }
         }
 
         // 6 razor-thin Apple Music waveform bars matched to album art / active Visual Style
-        let eq_x = pill.x + pill.w - 44.0;
+        let eq_x = if ultra_compact {
+            pill.x + pill.w - 38.0
+        } else {
+            pill.x + pill.w - 44.0
+        };
+        let max_bar_h = if ultra_compact { 12.0 } else { 17.0 };
         let playing = state.snapshot.media.status == MediaPlaybackStatus::Playing
             && !state.snapshot.adblock.spotify_ad_muted;
         let weights = [0.62_f32, 0.92, 0.78, 1.0, 0.84, 0.56];
@@ -838,9 +894,9 @@ impl IslandRenderer {
                 let s1 = (state.eq_phase * 2.5 + fi * 1.15).sin();
                 let s2 = (state.eq_phase * 1.6 - fi * 0.75).cos();
                 let norm = 0.5 + 0.34 * s1 + 0.16 * s2;
-                (4.0 + norm.clamp(0.0, 1.0) * 13.0 * w_mul).clamp(3.5, 17.0)
+                (3.0 + norm.clamp(0.0, 1.0) * (max_bar_h - 3.5) * w_mul).clamp(3.0, max_bar_h)
             } else {
-                3.5 + 2.5 * w_mul
+                3.0 + 2.0 * w_mul
             };
             let t = fi / 5.0;
             let rgb = if style == IslandStyle::MinimalStealth {

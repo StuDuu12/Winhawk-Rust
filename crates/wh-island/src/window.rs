@@ -39,7 +39,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::config::{load_settings_from_registry, IdleMode, NotchShape};
+use crate::config::{
+    load_settings_from_registry, DockPosition, IdleMode, MediaDisplayMode, NotchShape,
+};
 use crate::pomodoro::PomodoroTimer;
 use crate::renderer::{
     hit_test, rgba_premul_to_bgra_premul_rect, HitAction, IslandMode, IslandRenderer, IslandTab,
@@ -179,10 +181,12 @@ struct IslandWindowState {
     trimmed_on_idle: bool,
     win_x: i32,
     win_y: i32,
+    last_media_sig: String,
+    media_peek_until_ms: i64,
 }
 
 impl IslandWindowState {
-    fn compute_position(offset_x: i32, offset_y: i32) -> (i32, i32) {
+    fn compute_position(offset_x: i32, offset_y: i32, dock: DockPosition) -> (i32, i32) {
         unsafe {
             let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
             if !hmon.is_null() {
@@ -190,9 +194,19 @@ impl IslandWindowState {
                 mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
                 if GetMonitorInfoW(hmon, &mut mi) != 0 {
                     let mon_w = (mi.rcMonitor.right - mi.rcMonitor.left).max(WIN_W as i32);
-                    let x = mi.rcMonitor.left + (mon_w - WIN_W as i32) / 2 + offset_x;
-                    // Flush against the physical top screen bezel (y = 0)
-                    let y = mi.rcMonitor.top + offset_y;
+                    let x = match dock {
+                        DockPosition::TopRight | DockPosition::BottomRight => {
+                            mi.rcWork.right - WIN_W as i32 - 8 + offset_x
+                        }
+                        DockPosition::TopCenter | DockPosition::BottomCenter => {
+                            mi.rcMonitor.left + (mon_w - WIN_W as i32) / 2 + offset_x
+                        }
+                    };
+                    let y = if dock.is_bottom() {
+                        mi.rcWork.bottom - WIN_H as i32 - offset_y
+                    } else {
+                        mi.rcMonitor.top + offset_y
+                    };
                     return (x, y);
                 }
             }
@@ -203,8 +217,8 @@ impl IslandWindowState {
         }
     }
 
-    fn reposition(&mut self, offset_x: i32, offset_y: i32) {
-        let (x, y) = Self::compute_position(offset_x, offset_y);
+    fn reposition(&mut self, offset_x: i32, offset_y: i32, dock: DockPosition) {
+        let (x, y) = Self::compute_position(offset_x, offset_y, dock);
         self.win_x = x;
         self.win_y = y;
         unsafe {
@@ -246,16 +260,27 @@ impl IslandWindowState {
         let w = self.spring_w.value.clamp(16.0, EXPANDED_W + 14.0);
         let h = self.spring_h.value.clamp(6.0, EXPANDED_H + 10.0);
         let r = self.spring_r.value.clamp(4.0, 44.0);
-        let x = (WIN_W as f32 - w) * 0.5;
-        let shape = self
+        let (shape, dock) = self
             .shared
             .read()
-            .map(|s| NotchShape::from_str(&s.settings.notch_shape))
-            .unwrap_or(NotchShape::MacbookNotch);
-        // Floating iPhone Pill floats 10px below top bezel; MacBook Notch & Top Bar sit flush at y = 0!
-        let y = match shape {
-            NotchShape::FloatingPill if h > STEALTH_H + 4.0 => 10.0,
-            _ => 0.0,
+            .map(|s| {
+                (
+                    NotchShape::from_str(&s.settings.notch_shape),
+                    DockPosition::from_str(&s.settings.dock_position),
+                )
+            })
+            .unwrap_or((NotchShape::MacbookNotch, DockPosition::TopCenter));
+        let x = match dock {
+            DockPosition::TopRight | DockPosition::BottomRight => (WIN_W as f32 - w - 16.0).max(8.0),
+            DockPosition::TopCenter | DockPosition::BottomCenter => (WIN_W as f32 - w) * 0.5,
+        };
+        let y = if dock.is_bottom() {
+            (WIN_H as f32 - h - 8.0).max(0.0)
+        } else {
+            match shape {
+                NotchShape::FloatingPill if h > STEALTH_H + 4.0 => 10.0,
+                _ => 0.0,
+            }
         };
         PillRect { x, y, w, h, r }
     }
@@ -274,12 +299,21 @@ impl IslandWindowState {
                 }
             }
         }
-        // Only keep CompactMedia visible while audio is actively Playing (retracts cleanly when paused!)
         if snap.settings.enable_media
             && snap.media.active
             && snap.media.status == MediaPlaybackStatus::Playing
         {
-            return IslandMode::CompactMedia;
+            match MediaDisplayMode::from_str(&snap.settings.media_display_mode) {
+                MediaDisplayMode::AutoPeek => {
+                    if now_epoch_ms < self.media_peek_until_ms {
+                        return IslandMode::CompactMedia;
+                    }
+                    // After 3.5s peek, tuck smoothly into the 96x10 edge handle (0% tab obstruction!)
+                }
+                MediaDisplayMode::UltraCompact | MediaDisplayMode::FullCompact => {
+                    return IslandMode::CompactMedia;
+                }
+            }
         }
         let idle_mode = IdleMode::from_str(&snap.settings.idle_mode);
         if idle_mode == IdleMode::AutoHide && !self.pomodoro.running {
@@ -314,7 +348,15 @@ impl IslandWindowState {
                     (IDLE_W, IDLE_H, IDLE_R, 0.0)
                 }
             }
-            IslandMode::CompactMedia => (COMPACT_W, COMPACT_H, COMPACT_R, 0.0),
+            IslandMode::CompactMedia => {
+                if MediaDisplayMode::from_str(&snap.settings.media_display_mode)
+                    == MediaDisplayMode::UltraCompact
+                {
+                    (164.0, 30.0, 15.0, 0.0)
+                } else {
+                    (COMPACT_W, COMPACT_H, COMPACT_R, 0.0)
+                }
+            }
             IslandMode::ToastVolume => (TOAST_VOL_W, TOAST_VOL_H, TOAST_VOL_R, 0.0),
             IslandMode::ToastNotification => (TOAST_NOTIF_W, TOAST_NOTIF_H, TOAST_NOTIF_R, 0.0),
             IslandMode::Expanded => (EXPANDED_W, EXPANDED_H, EXPANDED_R, 1.0),
@@ -401,6 +443,19 @@ impl IslandWindowState {
             state_changed = true;
         }
 
+        // Trigger a clean 3.5s Auto-Peek whenever a new track starts or playback resumes
+        let media_sig = format!(
+            "{}|{}|{:?}",
+            snap.media.title, snap.media.artist, snap.media.status
+        );
+        if media_sig != self.last_media_sig {
+            self.last_media_sig = media_sig;
+            if snap.media.active && snap.media.status == MediaPlaybackStatus::Playing {
+                self.media_peek_until_ms = epoch_ms + 3_500;
+                state_changed = true;
+            }
+        }
+
         let current_minute = (epoch_ms / 60_000) as u32;
         if current_minute != self.last_minute {
             self.last_minute = current_minute;
@@ -451,7 +506,8 @@ impl IslandWindowState {
             .spring_tab_x
             .step(self.active_tab.target_x(), 380.0, 28.0, dt);
 
-        let eq_active = mode == IslandMode::CompactMedia
+        let eq_active = (mode == IslandMode::CompactMedia || mode == IslandMode::Stealth)
+            && snap.media.active
             && snap.media.status == MediaPlaybackStatus::Playing
             && !snap.adblock.spotify_ad_muted;
         if eq_active {
@@ -762,7 +818,8 @@ impl IslandWindowState {
 
     fn handle_reload(&mut self) {
         let new_settings = load_settings_from_registry();
-        self.reposition(new_settings.offset_x, new_settings.offset_y);
+        let dock = DockPosition::from_str(&new_settings.dock_position);
+        self.reposition(new_settings.offset_x, new_settings.offset_y, dock);
         // Apply synchronously into shared state BEFORE tick_and_render so the very first
         // frame immediately reflects the saved style/shape/idleMode with zero race!
         if let Ok(mut guard) = self.shared.write() {
@@ -801,11 +858,17 @@ pub fn run_island_window(
         };
         RegisterClassExW(&wc);
 
-        let (offset_x, offset_y) = shared
+        let (offset_x, offset_y, dock) = shared
             .read()
-            .map(|s| (s.settings.offset_x, s.settings.offset_y))
-            .unwrap_or((0, 8));
-        let (win_x, win_y) = IslandWindowState::compute_position(offset_x, offset_y);
+            .map(|s| {
+                (
+                    s.settings.offset_x,
+                    s.settings.offset_y,
+                    DockPosition::from_str(&s.settings.dock_position),
+                )
+            })
+            .unwrap_or((0, 0, DockPosition::TopCenter));
+        let (win_x, win_y) = IslandWindowState::compute_position(offset_x, offset_y, dock);
 
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
@@ -865,6 +928,8 @@ pub fn run_island_window(
             trimmed_on_idle: false,
             win_x,
             win_y,
+            last_media_sig: String::new(),
+            media_peek_until_ms: 0,
         });
 
         boxed.tick_and_render(true);
@@ -975,12 +1040,18 @@ unsafe extern "system" fn wnd_proc(
                 return 0;
             }
             WM_DISPLAYCHANGE => {
-                let (ox, oy) = state
+                let (ox, oy, dock) = state
                     .shared
                     .read()
-                    .map(|s| (s.settings.offset_x, s.settings.offset_y))
-                    .unwrap_or((0, 8));
-                state.reposition(ox, oy);
+                    .map(|s| {
+                        (
+                            s.settings.offset_x,
+                            s.settings.offset_y,
+                            DockPosition::from_str(&s.settings.dock_position),
+                        )
+                    })
+                    .unwrap_or((0, 0, DockPosition::TopCenter));
+                state.reposition(ox, oy, dock);
                 state.tick_and_render(true);
                 return 0;
             }
