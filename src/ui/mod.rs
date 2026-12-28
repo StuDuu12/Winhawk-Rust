@@ -21,9 +21,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 use theme::ThemeMode;
 use winhawk_rust::{
-    catalog, compiler, engine, mod_parser, origin_sync, windhawk_store, CatalogData, CatalogMod,
-    CompileResult, EngineStatus, InstalledMod, ModTemplate, OriginCheckReport, OriginSyncConfig,
-    RuntimeMode, WindhawkPaths,
+    catalog, compiler, engine, mod_parser, origin_sync, self_update, windhawk_store, CatalogData,
+    CatalogMod, CompileResult, EngineStatus, InstalledMod, ModTemplate, OriginCheckReport,
+    OriginSyncConfig, RuntimeMode, WindhawkPaths,
 };
 
 const SIDEBAR_WIDTH: f32 = 224.0;
@@ -120,6 +120,8 @@ enum BgEvent {
         mod_id: String,
         result: Result<CompileResult, String>,
     },
+    AppUpdateChecked(Option<self_update::AppUpdateInfo>),
+    AppUpdateApplied(Result<String, String>),
 }
 
 pub struct WindhawkApp {
@@ -142,6 +144,9 @@ pub struct WindhawkApp {
     busy_mods: HashSet<String>,
     active_install_progress: Option<(String, String, f32)>,
     error_logs: Vec<String>,
+    available_app_update: Option<self_update::AppUpdateInfo>,
+    app_update_busy: bool,
+    app_update_dismissed: bool,
 
     installed_search: String,
     new_mod_modal: NewModModalState,
@@ -191,6 +196,9 @@ impl WindhawkApp {
             busy_mods: HashSet::new(),
             active_install_progress: None,
             error_logs: Vec::new(),
+            available_app_update: None,
+            app_update_busy: false,
+            app_update_dismissed: false,
             installed_search: String::new(),
             new_mod_modal: NewModModalState::default(),
             explore_state: ExploreState::default(),
@@ -239,6 +247,20 @@ impl WindhawkApp {
                     }
                 });
             }
+        }
+
+        // Automatic background check for newer Windhawk Rust GitHub Releases
+        {
+            let tx_upd = app.tx.clone();
+            let ctx_upd = cc.egui_ctx.clone();
+            std::thread::spawn(move || {
+                if let Ok(opt) = self_update::check_for_app_update() {
+                    if opt.is_some() {
+                        let _ = tx_upd.send(BgEvent::AppUpdateChecked(opt));
+                        ctx_upd.request_repaint();
+                    }
+                }
+            });
         }
 
         app.refresh_all(&cc.egui_ctx);
@@ -1227,6 +1249,37 @@ impl WindhawkApp {
                     }
                 }
 
+                BgEvent::AppUpdateChecked(info) => {
+                    if let Some(ref u) = info {
+                        self.push_toast(
+                            ToastLevel::Info,
+                            format!(
+                                "New Windhawk Rust v{} available! Click 'Update Now' in the top banner.",
+                                u.latest_version
+                            ),
+                        );
+                    }
+                    self.available_app_update = info;
+                }
+
+                BgEvent::AppUpdateApplied(res) => {
+                    self.app_update_busy = false;
+                    match res {
+                        Ok(msg) => {
+                            self.push_toast(ToastLevel::Success, msg);
+                            #[cfg(target_os = "windows")]
+                            {
+                                // Exit cleanly so the detached updater script swaps binaries & relaunches!
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                        }
+                        Err(e) => self.push_toast(
+                            ToastLevel::Error,
+                            format!("App auto-update failed: {}", e),
+                        ),
+                    }
+                }
+
                 BgEvent::ResetToOriginFinished { mod_id, result } => {
                     self.busy_mods.remove(&mod_id);
                     match result {
@@ -1897,6 +1950,86 @@ impl eframe::App for WindhawkApp {
                     .inner_margin(Margin::symmetric(24, 20)),
             )
             .show(ctx, |ui| {
+                // Built-in App Auto-Update Notification Banner (1-Click In-Place Self-Updater!)
+                if !self.app_update_dismissed {
+                    if let Some(upd) = self.available_app_update.clone() {
+                        Frame::NONE
+                            .fill(p.bg_card)
+                            .stroke(Stroke::new(1.2_f32, p.accent))
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(Margin::symmetric(14, 10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    theme::status_badge(
+                                        ui,
+                                        &format!("v{}", upd.latest_version),
+                                        p.accent,
+                                        p.accent_soft,
+                                        p.accent,
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "New Windhawk Rust update available (current v{})",
+                                            upd.current_version
+                                        ))
+                                        .size(13.0)
+                                        .color(p.text_primary),
+                                    );
+
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("×")
+                                                        .size(14.0)
+                                                        .color(p.text_muted),
+                                                )
+                                                .fill(Color32::TRANSPARENT)
+                                                .stroke(Stroke::NONE),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.app_update_dismissed = true;
+                                        }
+                                        if theme::secondary_button(ui, "Release Notes").clicked() {
+                                            let _ = open::that(&upd.release_url);
+                                        }
+                                        ui.add_enabled_ui(!self.app_update_busy, |ui| {
+                                            let btn_label = if self.app_update_busy {
+                                                "Updating..."
+                                            } else {
+                                                "Update Now"
+                                            };
+                                            if theme::primary_button(ui, btn_label).clicked() {
+                                                self.app_update_busy = true;
+                                                self.push_toast(
+                                                    ToastLevel::Info,
+                                                    format!(
+                                                        "Downloading Windhawk Rust v{}...",
+                                                        upd.latest_version
+                                                    ),
+                                                );
+                                                let tx = self.tx.clone();
+                                                let ctx_c = ctx.clone();
+                                                let info_c = upd.clone();
+                                                std::thread::spawn(move || {
+                                                    let res = self_update::download_and_apply_update(
+                                                        &info_c,
+                                                    )
+                                                    .map_err(|e| format!("{:#}", e));
+                                                    let _ = tx.send(BgEvent::AppUpdateApplied(res));
+                                                    ctx_c.request_repaint();
+                                                });
+                                            }
+                                        });
+                                    });
+                                });
+                            });
+                        ui.add_space(12.0);
+                    }
+                }
+
                 // Live Mod Download & Compile Progress Bar Banner
                 if let Some((_mod_id, stage, progress)) = &self.active_install_progress {
                     Frame::NONE

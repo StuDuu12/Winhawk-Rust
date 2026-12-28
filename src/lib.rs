@@ -4,6 +4,7 @@ pub mod engine;
 pub mod mod_parser;
 pub mod models;
 pub mod origin_sync;
+pub mod self_update;
 #[cfg(target_os = "windows")]
 pub mod windhawk_store;
 #[cfg(not(target_os = "windows"))]
