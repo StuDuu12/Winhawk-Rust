@@ -63,7 +63,8 @@ pub fn resolve_clang_exe(paths: &WindhawkPaths) -> PathBuf {
     crate::windhawk_store::find_standalone_clang()
 }
 
-/// Install the standalone `llvm-mingw` (`clang++.exe`) toolchain via Windows Package Manager (`winget`)
+/// Install the standalone `llvm-mingw` (`clang++.exe`) toolchain via Windows Package Manager (`winget`),
+/// with automatic direct GitHub download fallback into `C:\ProgramData\WindhawkRust\Compiler\`
 /// so any fresh Windows PC can compile mods with zero dependency on original Windhawk.
 pub fn install_llvm_mingw_via_winget() -> Result<String> {
     #[cfg(not(target_os = "windows"))]
@@ -72,21 +73,18 @@ pub fn install_llvm_mingw_via_winget() -> Result<String> {
     }
     #[cfg(target_os = "windows")]
     {
+        // 1. Try official WinGet package (`MartinStorsjo.LLVM-MinGW.UCRT`)
         let mut cmd = Command::new("winget.exe");
         cmd.args([
             "install",
             "--id",
-            "mstorsjo.llvm-mingw.ucrt",
+            "MartinStorsjo.LLVM-MinGW.UCRT",
             "-e",
             "--accept-package-agreements",
             "--accept-source-agreements",
         ]);
         cmd.creation_flags(CREATE_NO_WINDOW);
-        let output = cmd
-            .output()
-            .context("Failed to launch winget.exe. Please install llvm-mingw manually from https://github.com/mstorsjo/llvm-mingw/releases")?;
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let winget_res = cmd.output();
         let found = crate::windhawk_store::find_standalone_clang();
         if found.exists() {
             return Ok(format!(
@@ -94,15 +92,56 @@ pub fn install_llvm_mingw_via_winget() -> Result<String> {
                 found.display()
             ));
         }
-        if !output.status.success() {
-            bail!(
-                "winget install failed ({}): {} {}",
-                output.status,
-                stdout,
-                stderr
-            );
+
+        // 2. Fallback: download latest official llvm-mingw UCRT x86_64 ZIP directly from GitHub
+        // into `C:\ProgramData\WindhawkRust\Compiler\` (works even if winget is missing/broken!)
+        let ps_script = r#"
+$ErrorActionPreference = 'Stop'
+$rel = Invoke-RestMethod 'https://api.github.com/repos/mstorsjo/llvm-mingw/releases/latest' -Headers @{'User-Agent'='WindhawkRust'}
+$asset = $rel.assets | Where-Object { $_.name -match 'ucrt-x86_64\.zip$' } | Select-Object -First 1
+if (-not $asset) { throw 'No ucrt-x86_64.zip asset found in llvm-mingw releases' }
+$tmpZip = Join-Path $env:TEMP 'llvm-mingw-ucrt.zip'
+$tmpDir = Join-Path $env:TEMP 'llvm-mingw-extract'
+if (Test-Path $tmpDir) { Remove-Item -Recurse -Force $tmpDir }
+Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $tmpZip -UseBasicParsing
+Expand-Archive -Path $tmpZip -DestinationPath $tmpDir -Force
+$inner = Get-ChildItem $tmpDir -Directory | Select-Object -First 1
+$dst = 'C:\ProgramData\WindhawkRust\Compiler'
+if (Test-Path $dst) { Remove-Item -Recurse -Force $dst }
+Move-Item -Path $inner.FullName -Destination $dst -Force
+Remove-Item -Force $tmpZip -ErrorAction SilentlyContinue
+Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
+"#;
+        let mut ps = Command::new("powershell.exe");
+        ps.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script]);
+        ps.creation_flags(CREATE_NO_WINDOW);
+        let ps_out = ps.output();
+
+        let found_after = crate::windhawk_store::find_standalone_clang();
+        if found_after.exists() {
+            return Ok(format!(
+                "Clang++ (llvm-mingw) downloaded and ready at {}",
+                found_after.display()
+            ));
         }
-        Ok("Clang++ (llvm-mingw) installed. Click Refresh to detect.".to_string())
+
+        let winget_err = winget_res
+            .map(|o| {
+                format!(
+                    "{} {}",
+                    String::from_utf8_lossy(&o.stdout).trim(),
+                    String::from_utf8_lossy(&o.stderr).trim()
+                )
+            })
+            .unwrap_or_else(|e| e.to_string());
+        let ps_err = ps_out
+            .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_string())
+            .unwrap_or_else(|e| e.to_string());
+        bail!(
+            "Automatic Clang++ install failed. WinGet: {} | GitHub fallback: {}",
+            winget_err,
+            ps_err
+        )
     }
 }
 
@@ -122,7 +161,7 @@ pub fn compile_mod(
     let clang = resolve_clang_exe(paths);
     if !clang.exists() {
         bail!(
-            "Clang++ compiler (llvm-mingw) not found. Go to 'Engine & Sync' -> click 'Install Clang++ (llvm-mingw)' (or run: winget install mstorsjo.llvm-mingw.ucrt)."
+            "Clang++ compiler (llvm-mingw) not found. Go to 'Engine & Sync' -> click 'Install Clang++ (llvm-mingw)' (or run: winget install MartinStorsjo.LLVM-MinGW.UCRT)."
         );
     }
 
