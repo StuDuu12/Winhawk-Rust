@@ -86,6 +86,11 @@ enum BgEvent {
         dry_run: bool,
         result: Result<CompileResult, String>,
     },
+    InstallProgress {
+        mod_id: String,
+        stage: String,
+        progress: f32,
+    },
     InstallFinished {
         mod_id: String,
         is_update: bool,
@@ -135,6 +140,8 @@ pub struct WindhawkApp {
     loading_engine: bool,
     engine_action_busy: bool,
     busy_mods: HashSet<String>,
+    active_install_progress: Option<(String, String, f32)>,
+    error_logs: Vec<String>,
 
     installed_search: String,
     new_mod_modal: NewModModalState,
@@ -182,6 +189,8 @@ impl WindhawkApp {
             loading_engine: false,
             engine_action_busy: false,
             busy_mods: HashSet::new(),
+            active_install_progress: None,
+            error_logs: Vec::new(),
             installed_search: String::new(),
             new_mod_modal: NewModModalState::default(),
             explore_state: ExploreState::default(),
@@ -242,14 +251,41 @@ impl WindhawkApp {
         self.theme_mode.save(&self.paths.app_data_dir);
     }
 
+    fn record_error(&mut self, msg: impl Into<String>) {
+        let m = msg.into();
+        let ts = chrono::Local::now().format("%H:%M:%S");
+        let entry = format!("[{}] ERROR: {}", ts, m);
+        self.error_logs.push(entry.clone());
+        if self.error_logs.len() > 200 {
+            let overflow = self.error_logs.len() - 200;
+            self.error_logs.drain(0..overflow);
+        }
+        let log_path = self.paths.app_data_dir.join("Logs").join("ui_errors.log");
+        if let Some(p) = log_path.parent() {
+            let _ = std::fs::create_dir_all(p);
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_path)
+        {
+            use std::io::Write;
+            let _ = writeln!(f, "{}", entry);
+        }
+    }
+
     fn push_toast(&mut self, level: ToastLevel, message: impl Into<String>) {
+        let msg = message.into();
+        if level == ToastLevel::Error {
+            self.record_error(msg.clone());
+        }
         let duration_secs = match level {
             ToastLevel::Error => 9.0,
             ToastLevel::Warning => 7.0,
             ToastLevel::Success | ToastLevel::Info => 4.5,
         };
         self.toasts.push(Toast {
-            message: message.into(),
+            message: msg,
             level,
             created_at: Instant::now(),
             duration_secs,
@@ -596,21 +632,45 @@ impl WindhawkApp {
 
     fn spawn_install_or_update(&mut self, ctx: &egui::Context, mod_id: String, is_update: bool) {
         self.busy_mods.insert(mod_id.clone());
-        self.push_toast(
-            ToastLevel::Info,
-            format!(
-                "{} '{}' (downloading & compiling)...",
-                if is_update { "Updating" } else { "Installing" },
-                mod_id
-            ),
-        );
+        let verb = if is_update { "Updating" } else { "Installing" };
+        self.active_install_progress = Some((
+            mod_id.clone(),
+            format!("{} '{}': Downloading source from Origin...", verb, mod_id),
+            0.15,
+        ));
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         let paths = self.paths.clone();
         std::thread::spawn(move || {
-            let res = catalog::fetch_mod_source(&mod_id)
-                .and_then(|src| windhawk_store::install_or_update_mod(&paths, &mod_id, &src))
-                .map_err(|e| format!("{:#}", e));
+            let _ = tx.send(BgEvent::InstallProgress {
+                mod_id: mod_id.clone(),
+                stage: format!("1/3 Downloading '{}' source from Origin...", mod_id),
+                progress: 0.22,
+            });
+            ctx.request_repaint();
+
+            let res = match catalog::fetch_mod_source(&mod_id) {
+                Ok(src) => {
+                    let _ = tx.send(BgEvent::InstallProgress {
+                        mod_id: mod_id.clone(),
+                        stage: format!("2/3 Compiling '{}' (C++23 -> x64 DLL with Clang++)...", mod_id),
+                        progress: 0.58,
+                    });
+                    ctx.request_repaint();
+                    let r = windhawk_store::install_or_update_mod(&paths, &mod_id, &src);
+                    if r.is_ok() {
+                        let _ = tx.send(BgEvent::InstallProgress {
+                            mod_id: mod_id.clone(),
+                            stage: format!("3/3 Activating '{}' & reloading engine...", mod_id),
+                            progress: 0.94,
+                        });
+                        ctx.request_repaint();
+                    }
+                    r
+                }
+                Err(e) => Err(e),
+            }
+            .map_err(|e| format!("{:#}", e));
             let _ = tx.send(BgEvent::InstallFinished {
                 mod_id,
                 is_update,
@@ -891,15 +951,45 @@ impl WindhawkApp {
                     }
                 }
 
+                BgEvent::InstallProgress {
+                    mod_id,
+                    stage,
+                    progress,
+                } => {
+                    self.active_install_progress = Some((mod_id, stage, progress));
+                }
+
                 BgEvent::InstallFinished {
                     mod_id,
                     is_update,
                     result,
                 } => {
                     self.busy_mods.remove(&mod_id);
+                    if self
+                        .active_install_progress
+                        .as_ref()
+                        .is_some_and(|(id, _, _)| id == &mod_id)
+                    {
+                        self.active_install_progress = None;
+                    }
                     match result {
                         Ok(res) => {
                             let ok = res.success;
+                            let err_preview = res
+                                .stderr
+                                .lines()
+                                .find(|l| l.to_ascii_lowercase().contains("error:"))
+                                .or_else(|| res.stderr.lines().next())
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            if !ok && !res.stderr.trim().is_empty() {
+                                self.record_error(format!(
+                                    "Compile stderr for '{}':\n{}",
+                                    mod_id,
+                                    res.stderr.trim()
+                                ));
+                            }
                             if let Some(detail) = &mut self.detail_state {
                                 if detail.mod_id == mod_id {
                                     detail.source_state.last_compile = Some(res);
@@ -916,11 +1006,14 @@ impl WindhawkApp {
                                     ),
                                 );
                                 self.spawn_load_installed(ctx);
+                                self.spawn_load_engine_status(ctx);
                             } else {
-                                self.push_toast(
-                                    ToastLevel::Error,
-                                    format!("Compilation failed while installing '{}'.", mod_id),
-                                );
+                                let detail_msg = if err_preview.is_empty() {
+                                    format!("Compilation failed while installing '{}'. See Engine & Sync -> Error Logs.", mod_id)
+                                } else {
+                                    format!("Compilation failed for '{}': {}", mod_id, err_preview)
+                                };
+                                self.push_toast(ToastLevel::Error, detail_msg);
                             }
                         }
                         Err(e) => self.push_toast(ToastLevel::Error, e),
@@ -1804,6 +1897,40 @@ impl eframe::App for WindhawkApp {
                     .inner_margin(Margin::symmetric(24, 20)),
             )
             .show(ctx, |ui| {
+                // Live Mod Download & Compile Progress Bar Banner
+                if let Some((_mod_id, stage, progress)) = &self.active_install_progress {
+                    Frame::NONE
+                        .fill(p.bg_card)
+                        .stroke(Stroke::new(1.0_f32, p.accent))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(Margin::symmetric(14, 10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(
+                                    RichText::new(stage)
+                                        .size(13.0)
+                                        .color(p.text_primary),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(format!("{}%", (progress * 100.0).round() as u32))
+                                            .size(12.5)
+                                            .color(p.accent),
+                                    );
+                                });
+                            });
+                            ui.add_space(6.0);
+                            ui.add(
+                                egui::ProgressBar::new(*progress)
+                                    .desired_height(6.0)
+                                    .animate(true),
+                            );
+                        });
+                    ui.add_space(12.0);
+                    ctx.request_repaint_after(Duration::from_millis(60));
+                }
                 egui::ScrollArea::vertical()
                     .id_salt("main_content_scroll")
                     .auto_shrink([false, false])
@@ -2138,6 +2265,7 @@ impl eframe::App for WindhawkApp {
                                 self.origin_sync_busy,
                                 self.loading_engine,
                                 self.engine_action_busy,
+                                &self.error_logs,
                             );
 
                             match act {
@@ -2421,6 +2549,12 @@ impl eframe::App for WindhawkApp {
                                         });
                                         ctx_c.request_repaint();
                                     });
+                                }
+                                AppSettingsAction::ClearErrorLogs => {
+                                    self.error_logs.clear();
+                                    let _ = std::fs::remove_file(
+                                        self.paths.app_data_dir.join("Logs").join("ui_errors.log"),
+                                    );
                                 }
                                 AppSettingsAction::None => {}
                             }

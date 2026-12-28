@@ -385,16 +385,35 @@ pub fn resolve_or_download_pdb(
         .trim_end_matches('/');
 
     let url = format!("{}/{}/{}/{}", server, rsds.pdb_name, rsds.guid_age, rsds.pdb_name);
-    if let Some(parent) = cache_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let tmp_path = cache_path.with_extension(format!("pdb.tmp.{}", std::process::id()));
+    // Pick writable cache path: prefer ProgramData\WindhawkRust\Engine\Symbols,
+    // fall back to %TEMP%\WindhawkRustSymbols for AppContainer / restricted processes!
+    let target_cache = if cache_path
+        .parent()
+        .map(|p| fs::create_dir_all(p).is_ok())
+        .unwrap_or(false)
+    {
+        cache_path
+    } else {
+        let fb = std::env::temp_dir()
+            .join("WindhawkRustSymbols")
+            .join(&rsds.pdb_name)
+            .join(&rsds.guid_age)
+            .join(&rsds.pdb_name);
+        if fb.is_file() {
+            return Some(fb);
+        }
+        if let Some(p) = fb.parent() {
+            let _ = fs::create_dir_all(p);
+        }
+        fb
+    };
+    let tmp_path = target_cache.with_extension(format!("pdb.tmp.{}", std::process::id()));
     let dl = http::http_get_to_file(&url, 30_000, &tmp_path, Some(b"Microsoft C/C++"));
     match dl {
         Ok((200, written)) if written >= 32 => {
-            let _ = fs::rename(&tmp_path, &cache_path);
-            if cache_path.is_file() {
-                return Some(cache_path);
+            let _ = fs::rename(&tmp_path, &target_cache);
+            if target_cache.is_file() {
+                return Some(target_cache);
             }
             let _ = fs::remove_file(&tmp_path);
         }

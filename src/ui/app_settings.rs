@@ -9,6 +9,7 @@ pub struct AppSettingsState {
     pub app_dirty: bool,
     pub engine_dirty: bool,
     pub initialized: bool,
+    pub errors_only: bool,
 }
 
 impl AppSettingsState {
@@ -49,6 +50,7 @@ pub enum AppSettingsAction {
     CheckAndSyncOriginNow,
     UpdateAllOfficialMods,
     SyncOriginHeaders,
+    ClearErrorLogs,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -61,6 +63,7 @@ pub fn render_app_settings_view(
     origin_sync_busy: bool,
     loading_engine: bool,
     engine_action_busy: bool,
+    error_logs: &[String],
 ) -> AppSettingsAction {
     let mut action = AppSettingsAction::None;
     let p = theme::palette(ui.ctx());
@@ -218,6 +221,111 @@ pub fn render_app_settings_view(
                 }
             });
         });
+    });
+
+    ui.add_space(14.0);
+
+    // =========================================================================
+    // 2B. LIVE ERROR & ENGINE LOGS CARD (Always visible for instant diagnostics!)
+    // =========================================================================
+    theme::card_frame_for(&p).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+
+        let mut combined: Vec<String> = Vec::new();
+        for e in error_logs {
+            combined.push(e.clone());
+        }
+        for l in &status.recent_logs {
+            combined.push(l.clone());
+        }
+        if let Some(ds) = &status.daemon_state {
+            for rl in &ds.recent_logs {
+                combined.push(rl.format_line());
+            }
+        }
+        let filtered: Vec<&String> = combined
+            .iter()
+            .filter(|line| {
+                if !state.errors_only {
+                    return true;
+                }
+                let low = line.to_ascii_lowercase();
+                low.contains("error")
+                    || low.contains("fail")
+                    || low.contains("denied")
+                    || low.contains("not found")
+                    || low.contains("fatal")
+                    || low.contains("panic")
+            })
+            .collect();
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(theme::heading_text("Error & Engine Logs", 16.0, p.text_primary));
+            if !error_logs.is_empty() {
+                theme::badge(
+                    ui,
+                    &format!("{} errors", error_logs.len()),
+                    p.danger_soft,
+                    p.danger,
+                );
+            } else {
+                theme::badge(ui, "Clean", p.success_soft, p.success);
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if theme::secondary_button(ui, "Clear").clicked() {
+                    action = AppSettingsAction::ClearErrorLogs;
+                }
+                if theme::secondary_button(ui, "Copy Logs").clicked() {
+                    let text = filtered
+                        .iter()
+                        .map(|s| s.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    ui.ctx().copy_text(text);
+                }
+                ui.checkbox(&mut state.errors_only, "Errors only");
+            });
+        });
+
+        ui.add_space(8.0);
+        egui::Frame::NONE
+            .fill(p.bg_input)
+            .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
+            .corner_radius(egui::CornerRadius::same(10))
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                egui::ScrollArea::vertical()
+                    .id_salt("engine_error_logs_scroll")
+                    .max_height(180.0)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        if filtered.is_empty() {
+                            ui.label(
+                                RichText::new("No error logs recorded yet.")
+                                    .color(p.text_muted)
+                                    .size(12.0),
+                            );
+                        } else {
+                            for line in filtered.iter().rev().take(80).rev() {
+                                let low = line.to_ascii_lowercase();
+                                let col = if low.contains("error")
+                                    || low.contains("fail")
+                                    || low.contains("fatal")
+                                    || low.contains("denied")
+                                {
+                                    p.danger
+                                } else if low.contains("warn") {
+                                    p.warning
+                                } else {
+                                    p.text_secondary
+                                };
+                                ui.label(RichText::new(*line).monospace().size(11.5).color(col));
+                            }
+                        }
+                    });
+            });
     });
 
     ui.add_space(14.0);

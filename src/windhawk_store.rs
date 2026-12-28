@@ -135,11 +135,35 @@ pub fn find_standalone_clang() -> PathBuf {
 /// Windows machine so Windhawk Rust runs 100% standalone without original Windhawk installed.
 pub fn bootstrap_standalone_environment() {
     let base = PathBuf::from(STANDALONE_APP_DATA_DIR);
+    let symbols_dir = base.join("Engine").join("Symbols");
+    let writable_dir = base.join("Engine").join("ModsWritable");
+    let logs_dir = base.join("Logs");
     let _ = std::fs::create_dir_all(base.join("Engine").join("64"));
     let _ = std::fs::create_dir_all(base.join("Engine").join("Mods").join("64"));
+    let _ = std::fs::create_dir_all(&symbols_dir);
+    let _ = std::fs::create_dir_all(&writable_dir);
     let _ = std::fs::create_dir_all(base.join("ModsSource"));
     let _ = std::fs::create_dir_all(base.join("Include"));
-    let _ = std::fs::create_dir_all(base.join("Logs"));
+    let _ = std::fs::create_dir_all(&logs_dir);
+
+    // Grant BUILTIN\Users (*S-1-5-32-545) Modify access to Symbols, ModsWritable, Engine & Logs
+    // so non-elevated explorer.exe can download PDB symbols (Taskbar.View.pdb, etc.) & write logs!
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        for dir in [&symbols_dir, &writable_dir, &logs_dir, &base.join("Engine")] {
+            let _ = std::process::Command::new("icacls.exe")
+                .args([
+                    dir.to_string_lossy().as_ref(),
+                    "/grant",
+                    "*S-1-5-32-545:(OI)(CI)M",
+                    "/Q",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+        }
+    }
 
     // Copy sibling binaries from extracted release ZIP into C:\ProgramData\WindhawkRust if missing
     if let Ok(cur) = std::env::current_exe() {
@@ -989,6 +1013,7 @@ pub fn set_mod_enabled(paths: &WindhawkPaths, mod_id: &str, enabled: bool) -> Re
     let disabled_val: u32 = if enabled { 0 } else { 1 };
     key.set_value("Disabled", &disabled_val)
         .map_err(|e| wrap_reg_write_err(e, "Failed to write Disabled value"))?;
+    crate::engine::signal_reload_event();
     Ok(())
 }
 
@@ -1045,6 +1070,7 @@ pub fn save_mod_settings(
         .set_value("SettingsChangeTime", &now)
         .map_err(|e| wrap_reg_write_err(e, "Failed to bump SettingsChangeTime"))?;
 
+    crate::engine::signal_reload_event();
     Ok(())
 }
 
@@ -1091,6 +1117,7 @@ pub fn save_mod_advanced(
         .set_value("SettingsChangeTime", &now)
         .map_err(|e| wrap_reg_write_err(e, "Failed to bump SettingsChangeTime"))?;
 
+    crate::engine::signal_reload_event();
     Ok(())
 }
 
@@ -1163,6 +1190,7 @@ pub fn install_or_update_mod(
 
     let _ = mod_key.create_subkey("Settings");
 
+    crate::engine::signal_reload_event();
     Ok(compile_res)
 }
 
