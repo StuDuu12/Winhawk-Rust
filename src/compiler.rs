@@ -131,6 +131,80 @@ Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
     }
 }
 
+/// Ensure `C:\ProgramData\WindhawkRust\Include\` has the complete standalone SDK headers
+/// (`windhawk_api.h`, `windhawk_utils.h`, `winrt/`, `wil/`) so WinUI/XAML styler mods
+/// like `windows-11-notification-center-styler` compile cleanly on any fresh Windows PC!
+pub fn ensure_sdk_headers_installed() -> Result<String> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok("SDK headers are Windows-only.".to_string())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let inc_dir = PathBuf::from(crate::windhawk_store::STANDALONE_APP_DATA_DIR).join("Include");
+        if inc_dir.join("winrt").is_dir()
+            && inc_dir.join("wil").is_dir()
+            && inc_dir.join("windhawk_api.h").is_file()
+        {
+            return Ok("Standalone SDK headers already installed.".to_string());
+        }
+
+        // Check sibling `assets\windhawk-sdk-headers.zip` next to exe first (offline instant extract!)
+        let mut local_zip: Option<PathBuf> = None;
+        if let Ok(cur) = std::env::current_exe() {
+            if let Some(dir) = cur.parent() {
+                let c1 = dir.join("assets").join("windhawk-sdk-headers.zip");
+                let c2 = dir.join("windhawk-sdk-headers.zip");
+                if c1.is_file() {
+                    local_zip = Some(c1);
+                } else if c2.is_file() {
+                    local_zip = Some(c2);
+                }
+            }
+        }
+
+        let zip_arg = local_zip
+            .as_ref()
+            .map(|p| p.to_string_lossy().replace('\'', "''"))
+            .unwrap_or_default();
+
+        let ps_script = format!(
+            r#"
+$ErrorActionPreference = 'Stop'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$dst = 'C:\ProgramData\WindhawkRust\Include'
+New-Item -ItemType Directory -Force -Path $dst | Out-Null
+$zipPath = '{}'
+$downloaded = $false
+if (-not $zipPath -or -not (Test-Path $zipPath)) {{
+    $zipPath = Join-Path $env:TEMP 'windhawk-sdk-headers.zip'
+    $wc = New-Object System.Net.WebClient
+    $wc.Headers.Add('User-Agent', 'WindhawkRust')
+    $wc.DownloadFile('https://raw.githubusercontent.com/StuDuu12/Winhawk-Rust/main/assets/windhawk-sdk-headers.zip', $zipPath)
+    $downloaded = $true
+}}
+Expand-Archive -Path $zipPath -DestinationPath $dst -Force
+if ($downloaded) {{ Remove-Item -Force $zipPath -ErrorAction SilentlyContinue }}
+"#,
+            zip_arg
+        );
+
+        let mut ps = Command::new("powershell.exe");
+        ps.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_script]);
+        ps.creation_flags(CREATE_NO_WINDOW);
+        let out = ps
+            .output()
+            .context("Failed to extract standalone SDK headers")?;
+
+        if inc_dir.join("winrt").is_dir() && inc_dir.join("wil").is_dir() {
+            Ok("Standalone SDK headers (winrt + wil + Windhawk API) installed.".to_string())
+        } else {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            bail!("Failed to install SDK headers: {}", err)
+        }
+    }
+}
+
 /// Compile a `.wh.cpp` mod using either Standalone system `llvm-mingw` `clang++.exe`
 /// (with `C:\ProgramData\WindhawkRust\Include` + Rust `windhawk.lib`) or Legacy Windhawk's Clang.
 ///
@@ -144,6 +218,11 @@ pub fn compile_mod(
     dry_run: bool,
 ) -> Result<CompileResult> {
     let start = Instant::now();
+    if paths.mode == RuntimeMode::Standalone
+        && (!paths.include_dir.join("winrt").is_dir() || !paths.include_dir.join("wil").is_dir())
+    {
+        let _ = ensure_sdk_headers_installed();
+    }
     let clang = resolve_clang_exe(paths);
     if !clang.exists() {
         bail!(

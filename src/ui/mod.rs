@@ -155,13 +155,6 @@ impl WindhawkApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         windhawk_store::bootstrap_standalone_environment();
         let paths = windhawk_store::discover_paths();
-        // Auto-fetch Windhawk C++ API headers in background on fresh PCs if missing
-        if paths.mode.is_standalone() && !paths.include_dir.join("windhawk_api.h").exists() {
-            let p_clone = paths.clone();
-            std::thread::spawn(move || {
-                let _ = origin_sync::sync_official_headers(&p_clone);
-            });
-        }
         let theme_mode = ThemeMode::load_saved(&paths.app_data_dir);
         theme::apply_theme_mode(&cc.egui_ctx, theme_mode);
 
@@ -178,7 +171,7 @@ impl WindhawkApp {
             catalog: cached_catalog,
             engine_status: EngineStatus {
                 service_status: "Checking...".to_string(),
-                paths,
+                paths: paths.clone(),
                 ..Default::default()
             },
             origin_sync_cfg,
@@ -199,9 +192,45 @@ impl WindhawkApp {
             last_trim: None,
             trimmed_since_interaction: false,
             last_telemetry_refresh: Instant::now(),
-            tx,
+            tx: tx.clone(),
             rx,
         };
+
+        // Fully automatic first-time Standalone setup (zero clicks required!):
+        // auto-extracts SDK headers (`winrt/`, `wil/`, `windhawk_api.h`) & auto-installs `Clang++ (llvm-mingw)`.
+        if paths.mode.is_standalone() {
+            let need_sdk = !paths.include_dir.join("winrt").is_dir()
+                || !paths.include_dir.join("wil").is_dir()
+                || !paths.include_dir.join("windhawk_api.h").is_file();
+            let need_clang = !windhawk_store::find_standalone_clang().exists();
+            if need_sdk || need_clang {
+                if need_clang {
+                    app.engine_action_busy = true;
+                    app.push_toast(
+                        ToastLevel::Info,
+                        "First-time setup: automatically installing Clang++ compiler & Windows SDK headers...",
+                    );
+                }
+                let ctx_c = cc.egui_ctx.clone();
+                let p_clone = paths.clone();
+                std::thread::spawn(move || {
+                    if need_sdk {
+                        if compiler::ensure_sdk_headers_installed().is_err() {
+                            let _ = origin_sync::sync_official_headers(&p_clone);
+                        }
+                    }
+                    if need_clang {
+                        let res = compiler::install_llvm_mingw_via_winget()
+                            .map_err(|e| format!("{:#}", e));
+                        let _ = tx.send(BgEvent::EngineActionFinished {
+                            action: "Auto-Install Clang++ (llvm-mingw)".to_string(),
+                            result: res,
+                        });
+                        ctx_c.request_repaint();
+                    }
+                });
+            }
+        }
 
         app.refresh_all(&cc.egui_ctx);
         app
