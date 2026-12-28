@@ -63,49 +63,43 @@ pub fn resolve_clang_exe(paths: &WindhawkPaths) -> PathBuf {
     crate::windhawk_store::find_standalone_clang()
 }
 
-/// Install the standalone `llvm-mingw` (`clang++.exe`) toolchain via Windows Package Manager (`winget`),
-/// with automatic direct GitHub download fallback into `C:\ProgramData\WindhawkRust\Compiler\`
-/// so any fresh Windows PC can compile mods with zero dependency on original Windhawk.
+/// Download and install the standalone `llvm-mingw` (`clang++.exe`) toolchain directly from
+/// official GitHub Releases into `C:\ProgramData\WindhawkRust\Compiler\` (machine-wide, works
+/// cleanly from Administrator context without hitting WinGet's user-scope restriction!).
 pub fn install_llvm_mingw_via_winget() -> Result<String> {
     #[cfg(not(target_os = "windows"))]
     {
-        Ok("Clang++ installation via winget is Windows-only.".to_string())
+        Ok("Clang++ installation is Windows-only.".to_string())
     }
     #[cfg(target_os = "windows")]
     {
-        // 1. Try official WinGet package (`MartinStorsjo.LLVM-MinGW.UCRT`)
-        let mut cmd = Command::new("winget.exe");
-        cmd.args([
-            "install",
-            "--id",
-            "MartinStorsjo.LLVM-MinGW.UCRT",
-            "-e",
-            "--accept-package-agreements",
-            "--accept-source-agreements",
-        ]);
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        let winget_res = cmd.output();
-        let found = crate::windhawk_store::find_standalone_clang();
-        if found.exists() {
+        let existing = crate::windhawk_store::find_standalone_clang();
+        if existing.exists() {
             return Ok(format!(
-                "Clang++ (llvm-mingw) installed and ready at {}",
-                found.display()
+                "Clang++ (llvm-mingw) is already installed at {}",
+                existing.display()
             ));
         }
 
-        // 2. Fallback: download latest official llvm-mingw UCRT x86_64 ZIP directly from GitHub
-        // into `C:\ProgramData\WindhawkRust\Compiler\` (works even if winget is missing/broken!)
+        // Download latest official llvm-mingw UCRT x86_64 ZIP directly from GitHub
+        // into `C:\ProgramData\WindhawkRust\Compiler\` (works 100% in Admin & LocalSystem!).
         let ps_script = r#"
 $ErrorActionPreference = 'Stop'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $rel = Invoke-RestMethod 'https://api.github.com/repos/mstorsjo/llvm-mingw/releases/latest' -Headers @{'User-Agent'='WindhawkRust'}
 $asset = $rel.assets | Where-Object { $_.name -match 'ucrt-x86_64\.zip$' } | Select-Object -First 1
 if (-not $asset) { throw 'No ucrt-x86_64.zip asset found in llvm-mingw releases' }
 $tmpZip = Join-Path $env:TEMP 'llvm-mingw-ucrt.zip'
 $tmpDir = Join-Path $env:TEMP 'llvm-mingw-extract'
 if (Test-Path $tmpDir) { Remove-Item -Recurse -Force $tmpDir }
-Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $tmpZip -UseBasicParsing
-Expand-Archive -Path $tmpZip -DestinationPath $tmpDir -Force
+$wc = New-Object System.Net.WebClient
+$wc.Headers.Add('User-Agent', 'WindhawkRust')
+$wc.DownloadFile($asset.browser_download_url, $tmpZip)
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+[System.IO.Compression.ZipFile]::ExtractToDirectory($tmpZip, $tmpDir)
 $inner = Get-ChildItem $tmpDir -Directory | Select-Object -First 1
+if (-not $inner) { throw 'Extracted archive did not contain a root folder' }
+New-Item -ItemType Directory -Force -Path 'C:\ProgramData\WindhawkRust' | Out-Null
 $dst = 'C:\ProgramData\WindhawkRust\Compiler'
 if (Test-Path $dst) { Remove-Item -Recurse -Force $dst }
 Move-Item -Path $inner.FullName -Destination $dst -Force
@@ -115,32 +109,24 @@ Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
         let mut ps = Command::new("powershell.exe");
         ps.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script]);
         ps.creation_flags(CREATE_NO_WINDOW);
-        let ps_out = ps.output();
+        let ps_out = ps
+            .output()
+            .context("Failed to execute PowerShell downloader for llvm-mingw")?;
 
         let found_after = crate::windhawk_store::find_standalone_clang();
         if found_after.exists() {
             return Ok(format!(
-                "Clang++ (llvm-mingw) downloaded and ready at {}",
+                "Clang++ (llvm-mingw) installed cleanly at {}",
                 found_after.display()
             ));
         }
 
-        let winget_err = winget_res
-            .map(|o| {
-                format!(
-                    "{} {}",
-                    String::from_utf8_lossy(&o.stdout).trim(),
-                    String::from_utf8_lossy(&o.stderr).trim()
-                )
-            })
-            .unwrap_or_else(|e| e.to_string());
-        let ps_err = ps_out
-            .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_string())
-            .unwrap_or_else(|e| e.to_string());
+        let stderr = String::from_utf8_lossy(&ps_out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&ps_out.stdout).trim().to_string();
         bail!(
-            "Automatic Clang++ install failed. WinGet: {} | GitHub fallback: {}",
-            winget_err,
-            ps_err
+            "Failed to download/extract llvm-mingw: {} {}",
+            stderr,
+            stdout
         )
     }
 }
