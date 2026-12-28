@@ -37,6 +37,7 @@ pub enum AppSettingsAction {
     LaunchDaemonTray,
     LaunchDaemonForeground,
     RestartExplorer,
+    InstallClangCompiler,
     StopLegacyService,
     StartLegacyService,
     RestartWindhawk { tray_only: bool },
@@ -203,6 +204,17 @@ pub fn render_app_settings_view(
                     .clicked()
                 {
                     action = AppSettingsAction::LaunchDaemonTray;
+                }
+
+                if is_standalone && !status.compiler_ready {
+                    if theme::primary_button(ui, "Install Clang++ (llvm-mingw)")
+                        .on_hover_text(
+                            "Automatically install standalone llvm-mingw compiler via winget (no original Windhawk needed)",
+                        )
+                        .clicked()
+                    {
+                        action = AppSettingsAction::InstallClangCompiler;
+                    }
                 }
             });
         });

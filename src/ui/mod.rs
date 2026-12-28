@@ -153,7 +153,15 @@ pub struct WindhawkApp {
 
 impl WindhawkApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        windhawk_store::bootstrap_standalone_environment();
         let paths = windhawk_store::discover_paths();
+        // Auto-fetch Windhawk C++ API headers in background on fresh PCs if missing
+        if paths.mode.is_standalone() && !paths.include_dir.join("windhawk_api.h").exists() {
+            let p_clone = paths.clone();
+            std::thread::spawn(move || {
+                let _ = origin_sync::sync_official_headers(&p_clone);
+            });
+        }
         let theme_mode = ThemeMode::load_saved(&paths.app_data_dir);
         theme::apply_theme_mode(&cc.egui_ctx, theme_mode);
 
@@ -2366,6 +2374,24 @@ impl eframe::App for WindhawkApp {
                                 }
                                 AppSettingsAction::RestartExplorer => {
                                     self.spawn_restart_explorer(ctx);
+                                }
+                                AppSettingsAction::InstallClangCompiler => {
+                                    self.engine_action_busy = true;
+                                    self.push_toast(
+                                        ToastLevel::Info,
+                                        "Installing standalone Clang++ (llvm-mingw) via winget...",
+                                    );
+                                    let tx = self.tx.clone();
+                                    let ctx_c = ctx.clone();
+                                    std::thread::spawn(move || {
+                                        let res = compiler::install_llvm_mingw_via_winget()
+                                            .map_err(|e| format!("{:#}", e));
+                                        let _ = tx.send(BgEvent::EngineActionFinished {
+                                            action: "Install Clang++ (llvm-mingw)".to_string(),
+                                            result: res,
+                                        });
+                                        ctx_c.request_repaint();
+                                    });
                                 }
                                 AppSettingsAction::None => {}
                             }

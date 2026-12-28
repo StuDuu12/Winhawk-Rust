@@ -180,6 +180,11 @@ pub fn find_standalone_clang() -> PathBuf {
     PathBuf::from("clang++")
 }
 
+pub fn bootstrap_standalone_environment() {
+    let paths = discover_standalone_paths();
+    let _ = load_store(&paths);
+}
+
 pub fn find_daemon_exe() -> PathBuf {
     find_island_binary().unwrap_or_else(|| PathBuf::from("windhawk-rust-island"))
 }

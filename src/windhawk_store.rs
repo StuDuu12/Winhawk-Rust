@@ -42,8 +42,20 @@ fn expand_env_vars(input: &str) -> String {
     out
 }
 
-/// Locate `clang++.exe` in standalone dir, on system `PATH`, or legacy Windhawk fallback.
+/// Locate `clang++.exe` in standalone dir, sibling dir, system `PATH`, WinGet `llvm-mingw`,
+/// or common LLVM/MSYS2 install locations (100% independent of original Windhawk!).
 pub fn find_standalone_clang() -> PathBuf {
+    // 1. Sibling `Compiler\bin\clang++.exe` next to current exe
+    if let Ok(cur) = std::env::current_exe() {
+        if let Some(dir) = cur.parent() {
+            let sibling = dir.join("Compiler").join("bin").join("clang++.exe");
+            if sibling.exists() {
+                return sibling;
+            }
+        }
+    }
+
+    // 2. Standalone `C:\ProgramData\WindhawkRust\Compiler\bin\clang++.exe`
     let bundled = PathBuf::from(STANDALONE_APP_DATA_DIR)
         .join("Compiler")
         .join("bin")
@@ -52,6 +64,7 @@ pub fn find_standalone_clang() -> PathBuf {
         return bundled;
     }
 
+    // 3. System / User PATH
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let candidate = dir.join("clang++.exe");
@@ -61,7 +74,101 @@ pub fn find_standalone_clang() -> PathBuf {
         }
     }
 
-    PathBuf::from(r"C:\Program Files\Windhawk\Compiler\bin\clang++.exe")
+    // 4. WinGet LLVM-MinGW packages (`%LOCALAPPDATA%\Microsoft\WinGet\Packages\*LLVM-MinGW*`)
+    let mut winget_roots: Vec<PathBuf> = Vec::new();
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        winget_roots.push(PathBuf::from(local).join("Microsoft").join("WinGet").join("Packages"));
+    }
+    if let Ok(users) = std::fs::read_dir(r"C:\Users") {
+        for entry in users.flatten() {
+            let p = entry
+                .path()
+                .join("AppData")
+                .join("Local")
+                .join("Microsoft")
+                .join("WinGet")
+                .join("Packages");
+            if p.is_dir() && !winget_roots.contains(&p) {
+                winget_roots.push(p);
+            }
+        }
+    }
+    for root in winget_roots {
+        if let Ok(pkgs) = std::fs::read_dir(&root) {
+            for pkg in pkgs.flatten() {
+                let name = pkg.file_name().to_string_lossy().to_ascii_lowercase();
+                if name.contains("llvm-mingw") || name.contains("llvm.llvm") {
+                    let direct = pkg.path().join("bin").join("clang++.exe");
+                    if direct.exists() {
+                        return direct;
+                    }
+                    if let Ok(sub) = std::fs::read_dir(pkg.path()) {
+                        for child in sub.flatten() {
+                            let nested = child.path().join("bin").join("clang++.exe");
+                            if nested.exists() {
+                                return nested;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Common standalone MSYS2 / Scoop / Chocolatey / LLVM paths
+    for extra in [
+        r"C:\msys64\ucrt64\bin\clang++.exe",
+        r"C:\msys64\mingw64\bin\clang++.exe",
+        r"C:\msys64\clang64\bin\clang++.exe",
+        r"C:\Program Files\LLVM\bin\clang++.exe",
+    ] {
+        let p = PathBuf::from(extra);
+        if p.exists() {
+            return p;
+        }
+    }
+
+    bundled
+}
+
+/// Auto-bootstrap `C:\ProgramData\WindhawkRust` and `HKLM\SOFTWARE\WindhawkRust` on a fresh
+/// Windows machine so Windhawk Rust runs 100% standalone without original Windhawk installed.
+pub fn bootstrap_standalone_environment() {
+    let base = PathBuf::from(STANDALONE_APP_DATA_DIR);
+    let _ = std::fs::create_dir_all(base.join("Engine").join("64"));
+    let _ = std::fs::create_dir_all(base.join("Engine").join("Mods").join("64"));
+    let _ = std::fs::create_dir_all(base.join("ModsSource"));
+    let _ = std::fs::create_dir_all(base.join("Include"));
+    let _ = std::fs::create_dir_all(base.join("Logs"));
+
+    // Copy sibling binaries from extracted release ZIP into C:\ProgramData\WindhawkRust if missing
+    if let Ok(cur) = std::env::current_exe() {
+        if let Some(dir) = cur.parent() {
+            let copies: &[(&str, PathBuf)] = &[
+                ("windhawk.dll", base.join("Engine").join("64").join("windhawk.dll")),
+                ("windhawk.lib", base.join("Engine").join("64").join("windhawk.lib")),
+                ("windhawk-rust-daemon.exe", base.join("windhawk-rust-daemon.exe")),
+                ("windhawk-rust-island.exe", base.join("windhawk-rust-island.exe")),
+            ];
+            for (src_name, dst) in copies {
+                let src = dir.join(src_name);
+                if src.is_file() && !dst.exists() {
+                    let _ = std::fs::copy(&src, dst);
+                }
+            }
+            let island_src = dir.join("mods").join("local-dynamic-island.wh.cpp");
+            let island_dst = base.join("ModsSource").join("local-dynamic-island.wh.cpp");
+            if island_src.is_file() && !island_dst.exists() {
+                let _ = std::fs::copy(&island_src, &island_dst);
+            }
+        }
+    }
+
+    // Initialize HKLM\SOFTWARE\WindhawkRust\Engine\Mods and Settings if we have admin rights
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let _ = hklm.create_subkey(format!(r"{}\Engine\Mods", STANDALONE_REGISTRY_ROOT));
+    let _ = hklm.create_subkey(format!(r"{}\Engine\Settings", STANDALONE_REGISTRY_ROOT));
+    let _ = hklm.create_subkey(format!(r"{}\Settings", STANDALONE_REGISTRY_ROOT));
 }
 
 /// Locate `windhawk-rust-daemon.exe` next to current exe, in `ProgramData\WindhawkRust`, or workspace `target/`.
@@ -242,7 +349,8 @@ pub fn discover_legacy_paths() -> WindhawkPaths {
 }
 
 /// Auto-discover Windhawk paths: uses Standalone mode if `WindhawkRust` is migrated (or `WH_RUST_MODE=standalone`),
-/// otherwise falls back to Legacy original Windhawk paths.
+/// Always defaults to Standalone pure-Rust mode (zero dependency on original Windhawk!).
+/// Only switches to Legacy mode if `WH_RUST_MODE=legacy` is explicitly requested.
 pub fn discover_paths() -> WindhawkPaths {
     if let Ok(env_mode) = std::env::var("WH_RUST_MODE") {
         match env_mode.trim().to_lowercase().as_str() {
@@ -252,11 +360,7 @@ pub fn discover_paths() -> WindhawkPaths {
         }
     }
 
-    if is_standalone_migrated() {
-        discover_standalone_paths()
-    } else {
-        discover_legacy_paths()
-    }
+    discover_standalone_paths()
 }
 
 fn read_user_profile(paths: &WindhawkPaths) -> Result<serde_json::Value> {

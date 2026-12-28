@@ -63,6 +63,49 @@ pub fn resolve_clang_exe(paths: &WindhawkPaths) -> PathBuf {
     crate::windhawk_store::find_standalone_clang()
 }
 
+/// Install the standalone `llvm-mingw` (`clang++.exe`) toolchain via Windows Package Manager (`winget`)
+/// so any fresh Windows PC can compile mods with zero dependency on original Windhawk.
+pub fn install_llvm_mingw_via_winget() -> Result<String> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok("Clang++ installation via winget is Windows-only.".to_string())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = Command::new("winget.exe");
+        cmd.args([
+            "install",
+            "--id",
+            "mstorsjo.llvm-mingw.ucrt",
+            "-e",
+            "--accept-package-agreements",
+            "--accept-source-agreements",
+        ]);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let output = cmd
+            .output()
+            .context("Failed to launch winget.exe. Please install llvm-mingw manually from https://github.com/mstorsjo/llvm-mingw/releases")?;
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let found = crate::windhawk_store::find_standalone_clang();
+        if found.exists() {
+            return Ok(format!(
+                "Clang++ (llvm-mingw) installed and ready at {}",
+                found.display()
+            ));
+        }
+        if !output.status.success() {
+            bail!(
+                "winget install failed ({}): {} {}",
+                output.status,
+                stdout,
+                stderr
+            );
+        }
+        Ok("Clang++ (llvm-mingw) installed. Click Refresh to detect.".to_string())
+    }
+}
+
 /// Compile a `.wh.cpp` mod using either Standalone system `llvm-mingw` `clang++.exe`
 /// (with `C:\ProgramData\WindhawkRust\Include` + Rust `windhawk.lib`) or Legacy Windhawk's Clang.
 ///
@@ -79,8 +122,7 @@ pub fn compile_mod(
     let clang = resolve_clang_exe(paths);
     if !clang.exists() {
         bail!(
-            "Clang++ compiler not found at {} (install llvm-mingw or migrate standalone compiler)",
-            clang.display()
+            "Clang++ compiler (llvm-mingw) not found. Go to 'Engine & Sync' -> click 'Install Clang++ (llvm-mingw)' (or run: winget install mstorsjo.llvm-mingw.ucrt)."
         );
     }
 
