@@ -232,12 +232,21 @@ pub fn read_engine_logs(paths: &WindhawkPaths, max_lines: usize) -> Vec<String> 
     lines
 }
 
+fn is_daemon_alive(pid: u32, processes: &[ProcessInfo]) -> bool {
+    processes
+        .iter()
+        .any(|p| p.pid == pid && p.name.eq_ignore_ascii_case("windhawk-rust-daemon.exe"))
+}
+
 /// Collect full Windhawk / WindhawkRust engine, service, daemon, process, admin, and settings status.
 pub fn get_engine_status(paths: &WindhawkPaths) -> EngineStatus {
     let (standalone_service_status, standalone_service_running) = query_standalone_service();
     let (legacy_service_status, legacy_service_running) = query_windhawk_service();
 
-    let daemon_state = read_daemon_state(paths);
+    let windhawk_processes = list_windhawk_processes();
+    // The file stays behind when the daemon stops, and then must not count as a running engine.
+    let daemon_state =
+        read_daemon_state(paths).filter(|s| is_daemon_alive(s.daemon_pid, &windhawk_processes));
     let daemon_running = daemon_state
         .as_ref()
         .map(|s| s.daemon_pid > 0 && !s.is_paused() && !s.status.eq_ignore_ascii_case("stopped"))
@@ -256,7 +265,6 @@ pub fn get_engine_status(paths: &WindhawkPaths) -> EngineStatus {
         RuntimeMode::Legacy => (legacy_service_status.clone(), legacy_service_running),
     };
 
-    let windhawk_processes = list_windhawk_processes();
     let is_admin = is_elevated(paths);
     let app_settings = read_app_settings(paths);
     let engine_settings = read_engine_settings(paths);
@@ -357,6 +365,30 @@ pub fn install_and_start_standalone_service(paths: &WindhawkPaths) -> Result<Str
     let start_out = run_daemon_command(paths, &["--start-service"])?;
     out.push_str(&start_out);
     Ok(out.trim().to_string())
+}
+
+/// Exists once the app has set up the service by itself.
+const SERVICE_SET_UP_MARKER: &str = "service_set_up";
+
+fn should_set_up_service(status: &str, original_running: bool, already_done: bool) -> bool {
+    status == "Not Installed" && !original_running && !already_done
+}
+
+/// True on a new install: without the service no mod is ever loaded. Only once, so the user can
+/// uninstall the service, and not next to a running original Windhawk, which may load the same mods.
+pub fn needs_service_setup(paths: &WindhawkPaths) -> bool {
+    paths.mode.is_standalone()
+        && should_set_up_service(
+            &query_standalone_service().0,
+            query_windhawk_service().1,
+            paths.app_data_dir.join(SERVICE_SET_UP_MARKER).exists(),
+        )
+}
+
+pub fn set_up_service(paths: &WindhawkPaths) -> Result<String> {
+    let out = install_and_start_standalone_service(paths)?;
+    let _ = std::fs::write(paths.app_data_dir.join(SERVICE_SET_UP_MARKER), "");
+    Ok(out)
 }
 
 /// Stop the standalone `WindhawkRust` Windows Service (and eject injected mods).
@@ -609,5 +641,35 @@ pub fn relaunch_as_admin() -> Result<()> {
             .spawn()
             .context("Failed to request UAC elevation")?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod service_setup_tests {
+    use super::{is_daemon_alive, should_set_up_service};
+    use crate::models::ProcessInfo;
+
+    #[test]
+    fn leftover_daemon_state_is_not_a_running_engine() {
+        let process = |pid, name: &str| ProcessInfo {
+            pid,
+            name: name.to_string(),
+            exe_path: String::new(),
+            memory_mb: 0.0,
+        };
+        let processes = [process(7, "windhawk-rust-daemon.exe"), process(8, "WindhawkRust.exe")];
+        assert!(is_daemon_alive(7, &processes));
+        assert!(!is_daemon_alive(8, &processes), "PID reused by another program");
+        assert!(!is_daemon_alive(9, &processes));
+    }
+
+    #[test]
+    fn service_is_set_up_only_on_a_new_install() {
+        assert!(should_set_up_service("Not Installed", false, false));
+        assert!(!should_set_up_service("Not Installed", false, true), "user uninstalled it");
+        assert!(!should_set_up_service("Not Installed", true, false), "original Windhawk runs");
+        for status in ["Stopped", "Running", "Unknown", "Cross-Platform Mode"] {
+            assert!(!should_set_up_service(status, false, false), "{status}");
+        }
     }
 }

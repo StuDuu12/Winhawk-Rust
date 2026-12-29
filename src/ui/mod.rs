@@ -250,16 +250,21 @@ impl WindhawkApp {
         }
 
         // Running processes keep the old engine until the service ejects and re-injects it.
-        if restart_service {
+        let set_up_service = engine::needs_service_setup(&paths);
+        if set_up_service || restart_service {
             app.engine_action_busy = true;
             let tx = app.tx.clone();
             let ctx_c = cc.egui_ctx.clone();
+            let paths = paths.clone();
             std::thread::spawn(move || {
-                let res = engine::restart_standalone_service_if_running()
-                    .map_err(|e| format!("{:#}", e));
+                let (action, res) = if set_up_service {
+                    ("Start Engine", engine::set_up_service(&paths))
+                } else {
+                    ("Update Engine", engine::restart_standalone_service_if_running())
+                };
                 let _ = tx.send(BgEvent::EngineActionFinished {
-                    action: "Update Engine".to_string(),
-                    result: res,
+                    action: action.to_string(),
+                    result: res.map_err(|e| format!("{:#}", e)),
                 });
                 ctx_c.request_repaint();
             });
@@ -353,6 +358,21 @@ impl WindhawkApp {
             self.engine_status.standalone_service_running || daemon_active
         } else {
             self.engine_status.service_running
+        }
+    }
+
+    /// Report a saved change, and say so when it has no effect because the engine is not running.
+    fn toast_mod_change(&mut self, message: String) {
+        let still_loading = self.engine_status.service_status == "Checking...";
+        if self.is_engine_running() || self.engine_action_busy || still_loading {
+            self.push_toast(ToastLevel::Success, message);
+        } else {
+            self.push_toast(
+                ToastLevel::Warning,
+                format!(
+                    "{message} It has no effect yet because the engine is not running: open Engine & Sync and click Start Engine."
+                ),
+            );
         }
     }
 
@@ -891,10 +911,7 @@ impl WindhawkApp {
                                     detail.settings_state.mark_saved();
                                 }
                             }
-                            self.push_toast(
-                                ToastLevel::Success,
-                                format!("Saved settings for '{}' (live reload triggered).", mod_id),
-                            );
+                            self.toast_mod_change(format!("Saved settings for '{}'.", mod_id));
                             self.spawn_load_installed(ctx);
                         }
                         Err(e) => self.push_toast(ToastLevel::Error, e),
@@ -1035,14 +1052,11 @@ impl WindhawkApp {
                                 }
                             }
                             if ok {
-                                self.push_toast(
-                                    ToastLevel::Success,
-                                    format!(
-                                        "{} '{}' successfully!",
-                                        if is_update { "Updated" } else { "Installed" },
-                                        mod_id
-                                    ),
-                                );
+                                self.toast_mod_change(format!(
+                                    "{} '{}' successfully!",
+                                    if is_update { "Updated" } else { "Installed" },
+                                    mod_id
+                                ));
                                 self.spawn_load_installed(ctx);
                                 self.spawn_load_engine_status(ctx);
                             } else {

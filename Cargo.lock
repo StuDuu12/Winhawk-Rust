@@ -4094,7 +4094,7 @@ dependencies = [
 
 [[package]]
 name = "wh-engine"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "iced-x86",
  "msvc-demangler",
@@ -4380,7 +4380,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
 name = "winhawk-rust"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "anyhow",
  "chrono",

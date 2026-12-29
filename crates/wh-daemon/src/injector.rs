@@ -1130,6 +1130,24 @@ impl DaemonConfig {
     }
 }
 
+/// What the daemon will load, or why it loads nothing. Logged on every change, because an idle daemon
+/// otherwise looks the same as a broken one.
+fn describe_injection_state(rules: &EngineRules, dll: &Path, dll_exists: bool, paused: bool) -> String {
+    let active: Vec<&str> =
+        rules.mods.iter().filter(|m| !m.disabled).map(|m| m.id.as_str()).collect();
+    if rules.safe_mode {
+        "No mods are loaded: safe mode is on".to_string()
+    } else if paused {
+        "No mods are loaded: the engine is paused".to_string()
+    } else if !dll_exists {
+        format!("No mods are loaded: engine DLL not found at {}", dll.display())
+    } else if active.is_empty() {
+        format!("No mods are loaded: none is enabled ({} installed)", rules.mods.len())
+    } else {
+        format!("Enabled mods: [{}]", active.join(", "))
+    }
+}
+
 /// Main injector daemon loop. Runs until `stop_flag` becomes true or `StopEvent` is signaled.
 /// On exit, cleanly signals global + local unload events so injected processes unload mods.
 pub fn run_daemon_loop(config: DaemonConfig, stop_flag: Arc<AtomicBool>) -> Result<()> {
@@ -1200,6 +1218,8 @@ pub fn run_daemon_loop(config: DaemonConfig, stop_flag: Arc<AtomicBool>) -> Resu
 
     let mut state_dirty = true;
     let mut was_paused = false;
+    let mut last_description = String::new();
+    let mut reported_failures: HashSet<String> = HashSet::new();
 
     loop {
         if stop_flag.load(Ordering::SeqCst) || stop_event.is_signaled() {
@@ -1271,6 +1291,12 @@ pub fn run_daemon_loop(config: DaemonConfig, stop_flag: Arc<AtomicBool>) -> Resu
 
         let active_mod_count = rules.mods.iter().filter(|m| !m.disabled).count();
         state.active_mod_count = active_mod_count;
+        let description = describe_injection_state(&rules, &dll_now, dll_exists, paused);
+        if description != last_description {
+            logs.info(&description);
+            last_description = description;
+            state_dirty = true;
+        }
         let can_inject = !paused && !rules.safe_mode && dll_exists && active_mod_count > 0;
 
         // Only snapshot processes when actively watching for injections or pruning live injected PIDs.
@@ -1383,7 +1409,15 @@ pub fn run_daemon_loop(config: DaemonConfig, stop_flag: Arc<AtomicBool>) -> Resu
                                                 pid,
                                                 SeenProcess::from_name(&proc_entry.exe_name, retry),
                                             );
-                                            if !is_expected_skip {
+                                            // Skips are normal for mods that target every process, but
+                                            // not for a program that a mod names. Report those once.
+                                            let lower_exe = proc_entry.exe_name.to_ascii_lowercase();
+                                            let report_skip = is_expected_skip
+                                                && rules.mods.iter().any(|m| {
+                                                    !m.disabled && m.explicitly_includes_exe(&lower_exe)
+                                                })
+                                                && reported_failures.insert(lower_exe);
+                                            if !is_expected_skip || report_skip {
                                                 logs.warn(format!(
                                                     "Failed to inject {} (PID {}): {}",
                                                     proc_entry.exe_name, pid, msg
@@ -1816,5 +1850,20 @@ mod tests {
                 matched_mods: vec!["ps-mod".to_string()]
             }
         );
+    }
+
+    #[test]
+    fn injection_state_names_the_reason() {
+        let dll = Path::new(r"C:\x\windhawk.dll");
+        let mut rules = EngineRules::default();
+        let describe = |r: &EngineRules, exists, paused| describe_injection_state(r, dll, exists, paused);
+        assert!(describe(&rules, true, false).contains("none is enabled (0 installed)"));
+        rules.mods.push(ModRule { id: "a".into(), ..Default::default() });
+        rules.mods.push(ModRule { id: "b".into(), disabled: true, ..Default::default() });
+        assert_eq!(describe(&rules, true, false), "Enabled mods: [a]");
+        assert!(describe(&rules, false, false).contains(r"not found at C:\x\windhawk.dll"));
+        assert!(describe(&rules, true, true).contains("paused"));
+        rules.safe_mode = true;
+        assert!(describe(&rules, true, false).contains("safe mode"));
     }
 }

@@ -4,7 +4,7 @@ resolver = "2"
 
 # Shared with wh-engine: the app compares it to decide whether an installed windhawk.dll is outdated.
 [workspace.package]
-version = "0.3.7"
+version = "0.3.8"
 
 [package]
 name = "winhawk-rust"
