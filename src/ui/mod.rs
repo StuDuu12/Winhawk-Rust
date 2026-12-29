@@ -165,7 +165,7 @@ pub struct WindhawkApp {
 
 impl WindhawkApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        windhawk_store::bootstrap_standalone_environment();
+        let restart_service = windhawk_store::bootstrap_standalone_environment();
         let paths = windhawk_store::discover_paths();
         let theme_mode = ThemeMode::load_saved(&paths.app_data_dir);
         theme::apply_theme_mode(&cc.egui_ctx, theme_mode);
@@ -247,6 +247,22 @@ impl WindhawkApp {
                     }
                 });
             }
+        }
+
+        // Running processes keep the old engine until the service ejects and re-injects it.
+        if restart_service {
+            app.engine_action_busy = true;
+            let tx = app.tx.clone();
+            let ctx_c = cc.egui_ctx.clone();
+            std::thread::spawn(move || {
+                let res = engine::restart_standalone_service_if_running()
+                    .map_err(|e| format!("{:#}", e));
+                let _ = tx.send(BgEvent::EngineActionFinished {
+                    action: "Update Engine".to_string(),
+                    result: res,
+                });
+                ctx_c.request_repaint();
+            });
         }
 
         // Automatic background check for newer Windhawk Rust GitHub Releases
@@ -2669,7 +2685,7 @@ impl eframe::App for WindhawkApp {
                                     self.engine_action_busy = true;
                                     self.push_toast(
                                         ToastLevel::Info,
-                                        "Installing standalone Clang++ (llvm-mingw) via winget...",
+                                        "Installing standalone Clang++ (llvm-mingw)...",
                                     );
                                     let tx = self.tx.clone();
                                     let ctx_c = ctx.clone();

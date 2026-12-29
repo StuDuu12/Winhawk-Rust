@@ -1,3 +1,4 @@
+use crate::app_update::spawn_app_update_thread;
 use crate::events::{
     create_permissive_event, is_engine_paused, signal_eject_all, to_wide_null, wait_any_handles,
     DualEvent, OwnedHandle, GLOBAL_RELOAD_EVENT, GLOBAL_STOP_EVENT, GLOBAL_UNLOAD_EVENT,
@@ -1172,6 +1173,12 @@ pub fn run_daemon_loop(config: DaemonConfig, stop_flag: Arc<AtomicBool>) -> Resu
         None
     };
 
+    let app_update_handle = if config.mode == "service" {
+        create_shutdown_event().map(|ev| (ev.clone(), spawn_app_update_thread(ev)))
+    } else {
+        None
+    };
+
     // Pre-build wait handle array for 0% CPU kernel-blocked waiting.
     let mut wait_handles: Vec<HANDLE> = Vec::with_capacity(4);
     stop_event.push_handles(&mut wait_handles);
@@ -1452,7 +1459,7 @@ pub fn run_daemon_loop(config: DaemonConfig, stop_flag: Arc<AtomicBool>) -> Resu
     }
 
     // Stop the background Origin Sync thread instantaneously before exiting.
-    if let Some((ev, jh)) = origin_sync_handle {
+    for (ev, jh) in app_update_handle.into_iter().chain(origin_sync_handle) {
         let _ = ev.set();
         let _ = jh.join();
     }

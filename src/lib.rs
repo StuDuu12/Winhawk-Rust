@@ -1,6 +1,8 @@
 pub mod catalog;
 pub mod compiler;
 pub mod engine;
+#[cfg(target_os = "windows")]
+pub mod install_acl;
 pub mod mod_parser;
 pub mod models;
 pub mod origin_sync;
@@ -113,9 +115,24 @@ mod integration_tests {
         assert_eq!(cached.mods.len(), cat.mods.len());
     }
 
+    /// The app only accepts a compiler in a protected folder; a developer's own may be anywhere on PATH.
+    fn use_compiler_on_path(paths: &mut models::WindhawkPaths) {
+        if paths.compiler_exe.exists() {
+            return;
+        }
+        let path_var = std::env::var_os("PATH").unwrap_or_default();
+        if let Some(exe) = std::env::split_paths(&path_var)
+            .map(|dir| dir.join("clang++.exe"))
+            .find(|exe| exe.exists())
+        {
+            paths.compiler_exe = exe;
+        }
+    }
+
     #[test]
     fn test_dry_run_compile_installed_mod() {
-        let paths = windhawk_store::discover_paths();
+        let mut paths = windhawk_store::discover_paths();
+        use_compiler_on_path(&mut paths);
         let mod_id = "taskbar-dock-animation";
         let src = windhawk_store::read_mod_source(&paths, mod_id)
             .expect("read taskbar-dock-animation.wh.cpp");
@@ -169,7 +186,8 @@ mod integration_tests {
             "local-already"
         );
 
-        let paths = windhawk_store::discover_paths_for_mode(RuntimeMode::Standalone);
+        let mut paths = windhawk_store::discover_paths_for_mode(RuntimeMode::Standalone);
+        use_compiler_on_path(&mut paths);
         for tmpl in ModTemplate::all() {
             let src = windhawk_store::generate_custom_mod_source(
                 "studio-test",

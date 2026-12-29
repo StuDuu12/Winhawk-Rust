@@ -157,6 +157,16 @@ fn test_compile_and_run_real_cpp_mod_against_windhawk_dll() {
         lib_path.display()
     );
 
+    // The app reads this tag from the file to detect outdated engines.
+    let version_tag = concat!("WINDHAWK_RUST_ENGINE_VERSION=", env!("CARGO_PKG_VERSION"), ";");
+    assert!(
+        fs::read(&dll_path)
+            .unwrap()
+            .windows(version_tag.len())
+            .any(|w| w == version_tag.as_bytes()),
+        "version tag missing from windhawk.dll"
+    );
+
     let pid = unsafe { GetCurrentProcessId() };
     let temp_root = env::temp_dir().join(format!("wh_engine_e2e_{}", pid));
     let mods_dir = temp_root.join("Mods").join("64");
@@ -251,44 +261,73 @@ void Wh_ModUninit() {
 "#;
     fs::write(&mod_cpp_path, cpp_source).unwrap();
 
-    // Compile real C++ mod DLL against OUR pure-Rust `windhawk.lib`!
-    let compile_out = Command::new(&clangpp)
-        .args([
-            "-std=c++23",
-            "-O2",
-            "-shared",
-            "-DUNICODE",
-            "-D_UNICODE",
-            "-DWINVER=0x0A00",
-            "-D_WIN32_WINNT=0x0A00",
-            "-D__USE_MINGW_ANSI_STDIO=0",
-            "-DWH_MOD",
-            r#"-DWH_MOD_ID=L"e2e-test-mod""#,
-            r#"-DWH_MOD_VERSION=L"1.0""#,
-            "-static-libstdc++",
-            "-static-libgcc",
-            "-target",
-            "x86_64-w64-mingw32",
-            "-Wl,--export-all-symbols",
-        ])
-        .arg("-idirafter")
-        .arg(&include_dir)
-        .arg(&mod_cpp_path)
-        .arg("-include")
-        .arg("windhawk_api.h")
-        .arg(&lib_path)
-        .arg("-o")
-        .arg(&mod_dll_path)
-        .output()
-        .expect("run clang++ to compile test mod");
+    // Second mod using the `BOOL Wh_ModSettingsChanged(BOOL* bReload)` signature.
+    let reload_dll_name = "e2e_reload_mod_1.0_000001.dll";
+    let reload_dll_path = mods_dir.join(reload_dll_name);
+    let reload_cpp_path = temp_root.join("e2e_reload_mod.wh.cpp");
+    let reload_source = r#"
+#include <windows.h>
 
-    assert!(
-        compile_out.status.success(),
-        "clang++ failed compiling C++ test mod:\nSTDOUT:\n{}\nSTDERR:\n{}",
-        String::from_utf8_lossy(&compile_out.stdout),
-        String::from_utf8_lossy(&compile_out.stderr)
-    );
-    assert!(mod_dll_path.is_file());
+BOOL Wh_ModInit() {
+    Wh_SetIntValue(L"InitCount", Wh_GetIntValue(L"InitCount", 0) + 1);
+    return TRUE;
+}
+
+BOOL Wh_ModSettingsChanged(BOOL* bReload) {
+    *bReload = Wh_GetIntSetting(L"NeedsReload");
+    Wh_SetIntValue(L"SettingsChangedCount", Wh_GetIntValue(L"SettingsChangedCount", 0) + 1);
+    return !Wh_GetIntSetting(L"Refuse");
+}
+
+void Wh_ModUninit() {
+    Wh_SetIntValue(L"UninitCount", Wh_GetIntValue(L"UninitCount", 0) + 1);
+}
+"#;
+    fs::write(&reload_cpp_path, reload_source).unwrap();
+
+    // Compile real C++ mod DLLs against OUR pure-Rust `windhawk.lib`!
+    for (mod_cpp_path, mod_dll_path) in [
+        (&mod_cpp_path, &mod_dll_path),
+        (&reload_cpp_path, &reload_dll_path),
+    ] {
+        let compile_out = Command::new(&clangpp)
+            .args([
+                "-std=c++23",
+                "-O2",
+                "-shared",
+                "-DUNICODE",
+                "-D_UNICODE",
+                "-DWINVER=0x0A00",
+                "-D_WIN32_WINNT=0x0A00",
+                "-D__USE_MINGW_ANSI_STDIO=0",
+                "-DWH_MOD",
+                r#"-DWH_MOD_ID=L"e2e-test-mod""#,
+                r#"-DWH_MOD_VERSION=L"1.0""#,
+                "-static-libstdc++",
+                "-static-libgcc",
+                "-target",
+                "x86_64-w64-mingw32",
+                "-Wl,--export-all-symbols",
+            ])
+            .arg("-idirafter")
+            .arg(&include_dir)
+            .arg(mod_cpp_path)
+            .arg("-include")
+            .arg("windhawk_api.h")
+            .arg(&lib_path)
+            .arg("-o")
+            .arg(mod_dll_path)
+            .output()
+            .expect("run clang++ to compile test mod");
+
+        assert!(
+            compile_out.status.success(),
+            "clang++ failed compiling C++ test mod:\nSTDOUT:\n{}\nSTDERR:\n{}",
+            String::from_utf8_lossy(&compile_out.stdout),
+            String::from_utf8_lossy(&compile_out.stderr)
+        );
+        assert!(mod_dll_path.is_file());
+    }
 
     // Configure isolated HKCU registry tree for this E2E test
     let reg_base = format!(r"SOFTWARE\WindhawkRustE2E_{}", pid);
@@ -313,6 +352,16 @@ void Wh_ModUninit() {
     reg_write_dword(reg_root.hkey(), &mod_sub, "LoggingEnabled", 1).unwrap();
     reg_write_dword(reg_root.hkey(), &mod_settings_sub, "Bonus[0]", 100).unwrap();
     reg_write_string(reg_root.hkey(), &mod_settings_sub, "Label[0]", "alpha").unwrap();
+
+    let reload_sub = reg_root.child(r"Mods\e2e-reload-mod");
+    let reload_settings_sub = reg_root.child(r"Mods\e2e-reload-mod\Settings");
+    let reload_storage_sub = reg_root.child(r"ModsWritable\e2e-reload-mod\LocalStorage");
+    reg_write_string(reg_root.hkey(), &reload_sub, "LibraryFileName", reload_dll_name).unwrap();
+    reg_write_dword(reg_root.hkey(), &reload_sub, "Disabled", 0).unwrap();
+    reg_write_string(reg_root.hkey(), &reload_sub, "Include", &exe_name).unwrap();
+    reg_write_dword(reg_root.hkey(), &reload_sub, "SettingsChangeTime", 1).unwrap();
+    reg_write_dword(reg_root.hkey(), &reload_settings_sub, "NeedsReload", 0).unwrap();
+    reg_write_dword(reg_root.hkey(), &reload_settings_sub, "Refuse", 0).unwrap();
 
     // Point windhawk.dll at our isolated HKCU registry + temp AppData + target function address
     env::set_var("WINDHAWK_RUST_REG_KEY", &reg_engine_spec);
@@ -373,6 +422,37 @@ void Wh_ModUninit() {
             reg_read_string(reg_root.hkey(), &mod_storage_sub, "LastLabel").as_deref(),
             Some("beta")
         );
+
+        // `BOOL Wh_ModSettingsChanged(BOOL* bReload)`: notified, reloaded on demand, unloaded on FALSE.
+        let reload_counts = || {
+            ["SettingsChangedCount", "InitCount", "UninitCount"].map(|name| {
+                reg_read_dword(reg_root.hkey(), &reload_storage_sub, name).unwrap_or(0)
+            })
+        };
+        let wait_for_counts = |expected: [u32; 3], what: &str| {
+            for _ in 0..30 {
+                if reload_counts() == expected {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            assert_eq!(reload_counts(), expected, "{what}");
+        };
+        wait_for_counts([0, 1, 0], "initial load");
+        reg_write_dword(reg_root.hkey(), &reload_sub, "SettingsChangeTime", 2).unwrap();
+        wait_for_counts([1, 1, 0], "callback without reload must keep the mod loaded");
+        reg_write_dword(reg_root.hkey(), &reload_settings_sub, "NeedsReload", 1).unwrap();
+        reg_write_dword(reg_root.hkey(), &reload_sub, "SettingsChangeTime", 3).unwrap();
+        wait_for_counts([2, 2, 1], "bReload=TRUE must unload and load the mod again");
+        reg_write_dword(reg_root.hkey(), &reload_settings_sub, "Refuse", 1).unwrap();
+        reg_write_dword(reg_root.hkey(), &reload_sub, "SettingsChangeTime", 4).unwrap();
+        wait_for_counts([3, 2, 2], "returning FALSE must unload the mod");
+        // Unrelated registry changes must not bring it back; new settings must.
+        reg_write_dword(reg_root.hkey(), &reload_settings_sub, "Refuse", 0).unwrap();
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(reload_counts(), [3, 2, 2], "refused mod must stay unloaded");
+        reg_write_dword(reg_root.hkey(), &reload_sub, "SettingsChangeTime", 5).unwrap();
+        wait_for_counts([3, 3, 2], "changed settings must load the refused mod again");
 
         // Clean shutdown via exported WhEngine_Shutdown -> must call BeforeUninit, restore bytes, call Uninit!
         let shutdown_sym = GetProcAddress(h_engine, b"WhEngine_Shutdown\0".as_ptr())

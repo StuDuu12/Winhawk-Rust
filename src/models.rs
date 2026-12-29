@@ -110,7 +110,12 @@ pub enum SettingKind {
     StringArray { default: Vec<String> },
     IntArray { default: Vec<i64> },
     Object { fields: Vec<SettingSchema> },
-    ObjectArray { item_fields: Vec<SettingSchema> },
+    ObjectArray {
+        item_fields: Vec<SettingSchema>,
+        /// Default entries, one schema list per entry.
+        #[serde(default)]
+        default: Vec<Vec<SettingSchema>>,
+    },
 }
 
 /// Definition of a setting item parsed from `// ==WindhawkModSettings==`.
@@ -433,6 +438,9 @@ pub struct AppSettings {
     pub disable_toolkit_hotkey: bool,
     pub mod_tasks_dialog_delay: u32,
     pub safe_mode: bool,
+    /// Standalone only: stop the service from installing new Windhawk Rust releases.
+    #[serde(default)]
+    pub disable_app_auto_update: bool,
 }
 
 /// Windhawk engine-level settings (`HKLM\SOFTWARE\Windhawk\Engine\Settings`).

@@ -89,8 +89,11 @@ $ErrorActionPreference = 'Stop'
 $rel = Invoke-RestMethod 'https://api.github.com/repos/mstorsjo/llvm-mingw/releases/latest' -Headers @{'User-Agent'='WindhawkRust'}
 $asset = $rel.assets | Where-Object { $_.name -match 'ucrt-x86_64\.zip$' } | Select-Object -First 1
 if (-not $asset) { throw 'No ucrt-x86_64.zip asset found in llvm-mingw releases' }
-$tmpZip = Join-Path $env:TEMP 'llvm-mingw-ucrt.zip'
-$tmpDir = Join-Path $env:TEMP 'llvm-mingw-extract'
+# Not in TEMP: moved files keep their access rights, and the user could change the compiler there.
+$base = 'C:\ProgramData\WindhawkRust'
+New-Item -ItemType Directory -Force -Path $base | Out-Null
+$tmpZip = Join-Path $base 'llvm-mingw-ucrt.zip'
+$tmpDir = Join-Path $base 'llvm-mingw-extract'
 if (Test-Path $tmpDir) { Remove-Item -Recurse -Force $tmpDir }
 $wc = New-Object System.Net.WebClient
 $wc.Headers.Add('User-Agent', 'WindhawkRust')
@@ -99,8 +102,7 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 [System.IO.Compression.ZipFile]::ExtractToDirectory($tmpZip, $tmpDir)
 $inner = Get-ChildItem $tmpDir -Directory | Select-Object -First 1
 if (-not $inner) { throw 'Extracted archive did not contain a root folder' }
-New-Item -ItemType Directory -Force -Path 'C:\ProgramData\WindhawkRust' | Out-Null
-$dst = 'C:\ProgramData\WindhawkRust\Compiler'
+$dst = Join-Path $base 'Compiler'
 if (Test-Path $dst) { Remove-Item -Recurse -Force $dst }
 Move-Item -Path $inner.FullName -Destination $dst -Force
 Remove-Item -Force $tmpZip -ErrorAction SilentlyContinue
@@ -177,7 +179,7 @@ New-Item -ItemType Directory -Force -Path $dst | Out-Null
 $zipPath = '{}'
 $downloaded = $false
 if (-not $zipPath -or -not (Test-Path $zipPath)) {{
-    $zipPath = Join-Path $env:TEMP 'windhawk-sdk-headers.zip'
+    $zipPath = 'C:\ProgramData\WindhawkRust\windhawk-sdk-headers.zip'
     $wc = New-Object System.Net.WebClient
     $wc.Headers.Add('User-Agent', 'WindhawkRust')
     $wc.DownloadFile('https://raw.githubusercontent.com/StuDuu12/Winhawk-Rust/main/assets/windhawk-sdk-headers.zip', $zipPath)
@@ -226,7 +228,7 @@ pub fn compile_mod(
     let clang = resolve_clang_exe(paths);
     if !clang.exists() {
         bail!(
-            "Clang++ compiler (llvm-mingw) not found. Go to 'Engine & Sync' -> click 'Install Clang++ (llvm-mingw)' (or run: winget install MartinStorsjo.LLVM-MinGW.UCRT)."
+            "Clang++ compiler (llvm-mingw) not found. Go to 'Engine & Sync' -> click 'Install Clang++ (llvm-mingw)'."
         );
     }
 

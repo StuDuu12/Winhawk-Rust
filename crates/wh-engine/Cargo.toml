@@ -1,6 +1,6 @@
 [package]
 name = "wh-engine"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
 description = "Pure-Rust Windhawk Engine DLL (windhawk.dll) compatible with Windhawk C ABI"
 

@@ -1,13 +1,13 @@
 use crate::catalog::fetch_mod_source;
 use crate::compiler::compile_mod;
-use crate::mod_parser::parse_mod_source;
+use crate::mod_parser::{parse_mod_source, populate_defaults};
 use crate::models::{
     AppSettings, CompileResult, EngineSettings, InstalledMod, ModMetadata, ModTemplate,
-    RuntimeMode, SettingValue, WindhawkPaths,
+    RuntimeMode, SettingSchema, SettingValue, WindhawkPaths,
 };
 use crate::origin_sync::compute_source_hash;
 use anyhow::{anyhow, Context, Result};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use winreg::enums::{
@@ -42,144 +42,167 @@ fn expand_env_vars(input: &str) -> String {
     out
 }
 
-/// Locate `clang++.exe` in standalone dir, sibling dir, system `PATH`, WinGet `llvm-mingw`,
-/// or common LLVM/MSYS2 install locations (100% independent of original Windhawk!).
+/// The compiler runs as administrator or SYSTEM, so it must be where normal users cannot replace it:
+/// our own `Compiler` folder or Program Files. Links are resolved, and `Compiler` may not be one.
+fn is_protected_compiler(exe: &Path, app_data_dir: &Path) -> bool {
+    let Ok(exe) = exe.canonicalize() else {
+        return false;
+    };
+    app_data_dir
+        .canonicalize()
+        .is_ok_and(|dir| exe.starts_with(dir.join("Compiler")))
+        || Path::new(r"C:\Program Files")
+            .canonicalize()
+            .is_ok_and(|dir| exe.starts_with(dir))
+}
+
+/// Locate `clang++.exe` in the standalone `Compiler` folder, or on `PATH` / in LLVM's default folder when
+/// that is inside Program Files. Returns the standalone path if none exists.
 pub fn find_standalone_clang() -> PathBuf {
-    // 1. Sibling `Compiler\bin\clang++.exe` next to current exe
-    if let Ok(cur) = std::env::current_exe() {
-        if let Some(dir) = cur.parent() {
-            let sibling = dir.join("Compiler").join("bin").join("clang++.exe");
-            if sibling.exists() {
-                return sibling;
-            }
+    let base = Path::new(STANDALONE_APP_DATA_DIR);
+    let bundled = base.join("Compiler").join("bin").join("clang++.exe");
+    let mut candidates = vec![bundled.clone()];
+    if let Some(path_var) = std::env::var_os("PATH") {
+        candidates.extend(std::env::split_paths(&path_var).map(|dir| dir.join("clang++.exe")));
+    }
+    candidates.push(PathBuf::from(r"C:\Program Files\LLVM\bin\clang++.exe"));
+    candidates
+        .into_iter()
+        .find(|exe| is_protected_compiler(exe, base))
+        .unwrap_or(bundled)
+}
+
+/// Written by `wh-engine` into `windhawk.dll`, followed by `<version>;`.
+const ENGINE_VERSION_MARKER: &[u8] = b"WINDHAWK_RUST_ENGINE_VERSION=";
+
+/// Version of a `windhawk.dll` on disk; `None` for a missing file or a build older than the marker.
+fn engine_dll_version(path: &Path) -> Option<(u32, u32, u32)> {
+    let bytes = std::fs::read(path).ok()?;
+    let start = bytes
+        .windows(ENGINE_VERSION_MARKER.len())
+        .position(|w| w == ENGINE_VERSION_MARKER)?
+        + ENGINE_VERSION_MARKER.len();
+    let len = bytes[start..].iter().take(32).position(|&b| b == b';')?;
+    let version = std::str::from_utf8(&bytes[start..start + len]).ok()?;
+    Some(crate::self_update::parse_semver(version))
+}
+
+/// Replace `dst` with `src` even while `dst` is loaded by running processes: Windows allows
+/// renaming a mapped DLL/EXE but not overwriting it. Restores the old file if the copy fails.
+fn replace_in_use_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if !dst.exists() {
+        return std::fs::copy(src, dst).map(|_| ());
+    }
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let mut old_name = dst.as_os_str().to_owned();
+    old_name.push(format!(".{millis}.old"));
+    let old = PathBuf::from(old_name);
+    std::fs::rename(dst, &old)?;
+    if let Err(e) = std::fs::copy(src, dst) {
+        let _ = std::fs::remove_file(dst);
+        let _ = std::fs::rename(&old, dst);
+        return Err(e);
+    }
+    // Fails while a process still has the old file loaded; it is then left behind.
+    let _ = std::fs::remove_file(&old);
+    Ok(())
+}
+
+/// Copy release files into the standalone install. Missing files are always copied; existing ones
+/// are replaced only when the bundled engine is newer, because a folder updated by the
+/// self-updater still holds the previous `windhawk.dll`. `copies` must list the engine DLL last:
+/// its version marks the upgrade as complete, so an interrupted one is retried on next launch.
+/// Returns true if an existing engine was replaced.
+fn deploy_bundled_files(copies: &[(PathBuf, PathBuf)]) -> std::io::Result<bool> {
+    let Some((dll_src, dll_dst)) = copies.last() else {
+        return Ok(false);
+    };
+    let had_engine = dll_dst.exists();
+    let upgrade = engine_dll_version(dll_src) > engine_dll_version(dll_dst);
+    for (src, dst) in copies {
+        if src.is_file() && src != dst && (upgrade || !dst.exists()) {
+            replace_in_use_file(src, dst)?;
         }
     }
+    Ok(upgrade && had_engine)
+}
 
-    // 2. Standalone `C:\ProgramData\WindhawkRust\Compiler\bin\clang++.exe`
-    let bundled = PathBuf::from(STANDALONE_APP_DATA_DIR)
-        .join("Compiler")
-        .join("bin")
-        .join("clang++.exe");
-    if bundled.exists() {
-        return bundled;
+/// Keep `ProgramData\WindhawkRust\WindhawkRust.exe` at least as new as the running app: the service
+/// runs it to auto-update, and older copies of the app hand over to it.
+fn deploy_app_exe(current_exe: &Path, base: &Path) -> Result<()> {
+    let installed_exe = base.join("WindhawkRust.exe");
+    let (key, _) = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .create_subkey(format!(r"{}\Settings", STANDALONE_REGISTRY_ROOT))?;
+    let installed: String = key.get_value("InstalledAppVersion").unwrap_or_default();
+    let version = env!("CARGO_PKG_VERSION");
+    if installed_exe.exists() && !crate::self_update::is_newer_version(&installed, version) {
+        return Ok(());
     }
+    if current_exe != installed_exe {
+        replace_in_use_file(current_exe, &installed_exe)?;
+    }
+    key.set_value("InstalledAppVersion", &version)?;
+    Ok(())
+}
 
-    // 3. System / User PATH
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join("clang++.exe");
-            if candidate.exists() {
-                return candidate;
-            }
-        }
+/// Earlier versions registered the daemon of the extracted ZIP folder as the service, which updates
+/// never reach. Point the service to the installed daemon. Returns true if it was changed.
+fn repoint_service_to_installed_daemon(base: &Path) -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    let daemon = base.join("windhawk-rust-daemon.exe");
+    let image_path: std::io::Result<String> = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(r"SYSTEM\CurrentControlSet\Services\WindhawkRust", KEY_READ)
+        .and_then(|key| key.get_value("ImagePath"));
+    let Ok(image_path) = image_path else {
+        return false; // Service not installed.
+    };
+    let expected = format!("\"{}\" --service", daemon.display());
+    if image_path.eq_ignore_ascii_case(&expected) || !daemon.is_file() {
+        return false;
     }
-
-    // 4. WinGet LLVM-MinGW packages (`%LOCALAPPDATA%\Microsoft\WinGet\Packages\*LLVM-MinGW*`)
-    let mut winget_roots: Vec<PathBuf> = Vec::new();
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        winget_roots.push(PathBuf::from(local).join("Microsoft").join("WinGet").join("Packages"));
-    }
-    if let Ok(users) = std::fs::read_dir(r"C:\Users") {
-        for entry in users.flatten() {
-            let p = entry
-                .path()
-                .join("AppData")
-                .join("Local")
-                .join("Microsoft")
-                .join("WinGet")
-                .join("Packages");
-            if p.is_dir() && !winget_roots.contains(&p) {
-                winget_roots.push(p);
-            }
-        }
-    }
-    for root in winget_roots {
-        if let Ok(pkgs) = std::fs::read_dir(&root) {
-            for pkg in pkgs.flatten() {
-                let name = pkg.file_name().to_string_lossy().to_ascii_lowercase();
-                if name.contains("llvm-mingw") || name.contains("llvm.llvm") {
-                    let direct = pkg.path().join("bin").join("clang++.exe");
-                    if direct.exists() {
-                        return direct;
-                    }
-                    if let Ok(sub) = std::fs::read_dir(pkg.path()) {
-                        for child in sub.flatten() {
-                            let nested = child.path().join("bin").join("clang++.exe");
-                            if nested.exists() {
-                                return nested;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 5. Common standalone MSYS2 / Scoop / Chocolatey / LLVM paths
-    for extra in [
-        r"C:\msys64\ucrt64\bin\clang++.exe",
-        r"C:\msys64\mingw64\bin\clang++.exe",
-        r"C:\msys64\clang64\bin\clang++.exe",
-        r"C:\Program Files\LLVM\bin\clang++.exe",
-    ] {
-        let p = PathBuf::from(extra);
-        if p.exists() {
-            return p;
-        }
-    }
-
-    bundled
+    std::process::Command::new("sc.exe")
+        .args(["config", "WindhawkRust", "binPath=", &expected])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .is_ok_and(|out| out.status.success())
 }
 
 /// Auto-bootstrap `C:\ProgramData\WindhawkRust` and `HKLM\SOFTWARE\WindhawkRust` on a fresh
 /// Windows machine so Windhawk Rust runs 100% standalone without original Windhawk installed.
-pub fn bootstrap_standalone_environment() {
+/// Returns true if the engine or the service registration changed, so the service needs a restart.
+pub fn bootstrap_standalone_environment() -> bool {
+    let mut restart_service = false;
     let base = PathBuf::from(STANDALONE_APP_DATA_DIR);
-    let symbols_dir = base.join("Engine").join("Symbols");
-    let writable_dir = base.join("Engine").join("ModsWritable");
     let logs_dir = base.join("Logs");
     let _ = std::fs::create_dir_all(base.join("Engine").join("64"));
     let _ = std::fs::create_dir_all(base.join("Engine").join("Mods").join("64"));
-    let _ = std::fs::create_dir_all(&symbols_dir);
-    let _ = std::fs::create_dir_all(&writable_dir);
     let _ = std::fs::create_dir_all(base.join("ModsSource"));
     let _ = std::fs::create_dir_all(base.join("Include"));
     let _ = std::fs::create_dir_all(&logs_dir);
 
-    // Grant BUILTIN\Users (*S-1-5-32-545) Modify access to Symbols, ModsWritable, Engine & Logs
-    // so non-elevated explorer.exe can download PDB symbols (Taskbar.View.pdb, etc.) & write logs!
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        for dir in [&symbols_dir, &writable_dir, &logs_dir, &base.join("Engine")] {
-            let _ = std::process::Command::new("icacls.exe")
-                .args([
-                    dir.to_string_lossy().as_ref(),
-                    "/grant",
-                    "*S-1-5-32-545:(OI)(CI)M",
-                    "/Q",
-                ])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
-        }
+    // Before the copies below, so they land in a folder other users cannot change.
+    if let Err(e) = crate::install_acl::secure_install_dir(&base) {
+        crate::self_update::append_log(&format!("Failed to restrict the install folder: {e}"));
     }
 
-    // Copy sibling binaries from extracted release ZIP into C:\ProgramData\WindhawkRust if missing
+    // Copy sibling binaries from extracted release ZIP into C:\ProgramData\WindhawkRust if missing or older
     if let Ok(cur) = std::env::current_exe() {
         if let Some(dir) = cur.parent() {
-            let copies: &[(&str, PathBuf)] = &[
-                ("windhawk.dll", base.join("Engine").join("64").join("windhawk.dll")),
-                ("windhawk.lib", base.join("Engine").join("64").join("windhawk.lib")),
-                ("windhawk-rust-daemon.exe", base.join("windhawk-rust-daemon.exe")),
-                ("windhawk-rust-island.exe", base.join("windhawk-rust-island.exe")),
-            ];
-            for (src_name, dst) in copies {
-                let src = dir.join(src_name);
-                if src.is_file() && !dst.exists() {
-                    let _ = std::fs::copy(&src, dst);
-                }
-            }
+            let engine_64 = base.join("Engine").join("64");
+            let copies = [
+                ("windhawk-rust-daemon.exe", &base),
+                ("windhawk-rust-island.exe", &base),
+                ("windhawk.lib", &engine_64),
+                ("windhawk.dll", &engine_64),
+            ]
+            .map(|(name, dst_dir)| (dir.join(name), dst_dir.join(name)));
+            restart_service = deploy_bundled_files(&copies).unwrap_or(false);
+            let _ = deploy_app_exe(&cur, &base);
+            restart_service |= repoint_service_to_installed_daemon(&base);
             let island_src = dir.join("mods").join("local-dynamic-island.wh.cpp");
             let island_dst = base.join("ModsSource").join("local-dynamic-island.wh.cpp");
             if island_src.is_file() && !island_dst.exists() {
@@ -193,17 +216,21 @@ pub fn bootstrap_standalone_environment() {
     let _ = hklm.create_subkey(format!(r"{}\Engine\Mods", STANDALONE_REGISTRY_ROOT));
     let _ = hklm.create_subkey(format!(r"{}\Engine\Settings", STANDALONE_REGISTRY_ROOT));
     let _ = hklm.create_subkey(format!(r"{}\Settings", STANDALONE_REGISTRY_ROOT));
+
+    repair_missing_settings(&discover_standalone_paths());
+    restart_service
 }
 
-/// Locate `windhawk-rust-daemon.exe` next to current exe, in `ProgramData\WindhawkRust`, or workspace `target/`.
+/// Locate `windhawk-rust-daemon.exe` in `ProgramData\WindhawkRust`, next to current exe, or in workspace
+/// `target/`. The installed copy comes first: it registers itself as the service and gets the updates.
 pub fn find_daemon_exe() -> PathBuf {
-    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut candidates =
+        vec![PathBuf::from(STANDALONE_APP_DATA_DIR).join("windhawk-rust-daemon.exe")];
     if let Ok(cur) = std::env::current_exe() {
         if let Some(dir) = cur.parent() {
             candidates.push(dir.join("windhawk-rust-daemon.exe"));
         }
     }
-    candidates.push(PathBuf::from(STANDALONE_APP_DATA_DIR).join("windhawk-rust-daemon.exe"));
     if let Ok(cwd) = std::env::current_dir() {
         candidates.push(cwd.join("target").join("release").join("windhawk-rust-daemon.exe"));
         candidates.push(cwd.join("target").join("debug").join("windhawk-rust-daemon.exe"));
@@ -1017,6 +1044,110 @@ pub fn set_mod_enabled(paths: &WindhawkPaths, mod_id: &str, enabled: bool) -> Re
     Ok(())
 }
 
+/// Bump SettingsChangeTime strictly monotonically so Windhawk engine always live-reloads
+/// even when it changes twice within the same second.
+fn bump_settings_change_time(mod_key: &RegKey) -> Result<()> {
+    let prev: u32 = mod_key.get_value("SettingsChangeTime").unwrap_or(0);
+    let now = unix_timestamp_u32().max(prev.saturating_add(1));
+    mod_key
+        .set_value("SettingsChangeTime", &now)
+        .map_err(|e| wrap_reg_write_err(e, "Failed to bump SettingsChangeTime"))
+}
+
+fn write_setting(settings_key: &RegKey, name: &str, value: &SettingValue) -> Result<()> {
+    match value {
+        SettingValue::String(s) => settings_key.set_value(name, s),
+        SettingValue::Dword(d) => settings_key.set_value(name, d),
+    }
+    .map_err(|e| wrap_reg_write_err(e, &format!("Failed to write setting '{}'", name)))
+}
+
+/// `list[0].child` -> `Some("list")`; `None` for settings outside arrays.
+fn array_base(name: &str) -> Option<&str> {
+    name.find('[').map(|i| &name[..i])
+}
+
+/// Write the schema defaults a mod has no value for: the engine returns 0 / "" for missing values,
+/// so mods rely on them being in the registry. Existing values are never changed.
+/// Returns the number of values written.
+///
+/// An array without values may have been emptied by the user, so arrays are filled only once; the
+/// ones already handled are listed in `SeededArrays` on the mod key. Without that list (mods
+/// installed before it existed) a missing plain setting means defaults were never written.
+fn fill_missing_settings(mod_key: &RegKey, schema: &[SettingSchema]) -> Result<usize> {
+    let (settings_key, _) = mod_key
+        .create_subkey("Settings")
+        .map_err(|e| wrap_reg_write_err(e, "Failed to open/create Settings subkey"))?;
+    let existing: HashSet<String> = settings_key.enum_values().flatten().map(|(n, _)| n).collect();
+    let mut defaults = BTreeMap::new();
+    populate_defaults("", schema, &mut defaults);
+
+    let seeded: Option<Vec<String>> = mod_key.get_value("SeededArrays").ok();
+    let never_filled = existing.is_empty()
+        || defaults
+            .keys()
+            .any(|k| array_base(k).is_none() && !existing.contains(k));
+    let has_values = |base: &str| existing.iter().any(|k| array_base(k) == Some(base));
+
+    let mut written = 0;
+    for (name, value) in &defaults {
+        let missing = match array_base(name) {
+            None => !existing.contains(name),
+            Some(base) => {
+                !has_values(base)
+                    && match &seeded {
+                        Some(list) => !list.iter().any(|b| b == base),
+                        None => never_filled,
+                    }
+            }
+        };
+        if missing {
+            write_setting(&settings_key, name, value)?;
+            written += 1;
+        }
+    }
+
+    let mut now_seeded: Vec<String> = seeded.clone().unwrap_or_default();
+    for base in defaults.keys().filter_map(|k| array_base(k)) {
+        if !now_seeded.iter().any(|b| b == base) {
+            now_seeded.push(base.to_string());
+        }
+    }
+    if !now_seeded.is_empty() && seeded.as_ref() != Some(&now_seeded) {
+        mod_key
+            .set_value("SeededArrays", &now_seeded)
+            .map_err(|e| wrap_reg_write_err(e, "Failed to write SeededArrays"))?;
+    }
+    Ok(written)
+}
+
+/// Fill in defaults for mods installed by versions that left `Settings` empty, or updated by the
+/// daemon's Origin Sync, which does not know the settings schema.
+fn repair_missing_settings(paths: &WindhawkPaths) {
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let Ok(mods_key) =
+        hklm.open_subkey_with_flags(format!(r"{}\Engine\Mods", paths.registry_root), KEY_READ)
+    else {
+        return;
+    };
+    let mut any_written = false;
+    for mod_id in mods_key.enum_keys().flatten() {
+        let Ok(source) = read_mod_source(paths, &mod_id) else {
+            continue;
+        };
+        let Ok(mod_key) = mods_key.open_subkey_with_flags(&mod_id, KEY_ALL_ACCESS) else {
+            continue;
+        };
+        let schema = parse_mod_source(&source).settings_schema;
+        if fill_missing_settings(&mod_key, &schema).unwrap_or(0) > 0 {
+            any_written |= bump_settings_change_time(&mod_key).is_ok();
+        }
+    }
+    if any_written {
+        crate::engine::signal_reload_event();
+    }
+}
+
 /// Save mod settings into `HKLM\SOFTWARE\Windhawk\Engine\Mods\<mod_id>\Settings`
 /// and bump `SettingsChangeTime` so Windhawk live-reloads the mod.
 pub fn save_mod_settings(
@@ -1048,27 +1179,10 @@ pub fn save_mod_settings(
 
     // Write current settings.
     for (k, v) in settings {
-        match v {
-            SettingValue::String(s) => {
-                settings_key
-                    .set_value(k, s)
-                    .map_err(|e| wrap_reg_write_err(e, &format!("Failed to write setting '{}'", k)))?;
-            }
-            SettingValue::Dword(d) => {
-                settings_key
-                    .set_value(k, d)
-                    .map_err(|e| wrap_reg_write_err(e, &format!("Failed to write setting '{}'", k)))?;
-            }
-        }
+        write_setting(&settings_key, k, v)?;
     }
 
-    // Bump SettingsChangeTime strictly monotonically so Windhawk engine always live-reloads
-    // even when the user clicks Save twice within the same second.
-    let prev: u32 = mod_key.get_value("SettingsChangeTime").unwrap_or(0);
-    let now = unix_timestamp_u32().max(prev.saturating_add(1));
-    mod_key
-        .set_value("SettingsChangeTime", &now)
-        .map_err(|e| wrap_reg_write_err(e, "Failed to bump SettingsChangeTime"))?;
+    bump_settings_change_time(&mod_key)?;
 
     crate::engine::signal_reload_event();
     Ok(())
@@ -1159,6 +1273,9 @@ pub fn install_or_update_mod(
         .create_subkey(&mod_key_path)
         .map_err(|e| wrap_reg_write_err(e, &format!("Failed to register mod '{}'", effective_id)))?;
 
+    // Before the values below make the engine load the mod, so its first init sees the defaults.
+    fill_missing_settings(&mod_key, &parsed.settings_schema)?;
+
     // Preserve existing Disabled state if updating; default to 0 (enabled) for fresh install.
     let existing_disabled: Option<u32> = mod_key.get_value("Disabled").ok();
     if existing_disabled.is_none() {
@@ -1187,8 +1304,6 @@ pub fn install_or_update_mod(
     mod_key
         .set_value("SettingsChangeTime", &now)
         .map_err(|e| wrap_reg_write_err(e, "Failed to set SettingsChangeTime"))?;
-
-    let _ = mod_key.create_subkey("Settings");
 
     crate::engine::signal_reload_event();
     Ok(compile_res)
@@ -1245,6 +1360,7 @@ pub fn read_app_settings(paths: &WindhawkPaths) -> AppSettings {
         disable_toolkit_hotkey: read_reg_u32(&key, "DisableToolkitHotkey") != 0,
         mod_tasks_dialog_delay: read_reg_u32(&key, "ModTasksDialogDelay"),
         safe_mode: read_reg_u32(&key, "SafeMode") != 0,
+        disable_app_auto_update: read_reg_u32(&key, "DisableAppAutoUpdate") != 0,
     }
 }
 
@@ -1281,6 +1397,10 @@ pub fn save_app_settings(paths: &WindhawkPaths, s: &AppSettings) -> Result<()> {
         .map_err(|e| wrap_reg_write_err(e, "Failed to write ModTasksDialogDelay"))?;
     key.set_value("SafeMode", &(if s.safe_mode { 1u32 } else { 0u32 }))
         .map_err(|e| wrap_reg_write_err(e, "Failed to write SafeMode"))?;
+    if paths.mode.is_standalone() {
+        key.set_value("DisableAppAutoUpdate", &u32::from(s.disable_app_auto_update))
+            .map_err(|e| wrap_reg_write_err(e, "Failed to write DisableAppAutoUpdate"))?;
+    }
 
     Ok(())
 }
@@ -1342,4 +1462,85 @@ pub fn save_engine_settings(paths: &WindhawkPaths, s: &EngineSettings) -> Result
 /// Helper to check whether a directory exists (useful for diagnostics).
 pub fn path_exists(p: &Path) -> bool {
     p.exists()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use winreg::enums::HKEY_CURRENT_USER;
+
+    fn schema(yaml: &str) -> Vec<SettingSchema> {
+        crate::mod_parser::parse_settings_yaml(yaml).unwrap()
+    }
+
+    #[test]
+    fn fill_missing_settings_keeps_user_values_and_emptied_arrays() {
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let path = format!(r"SOFTWARE\WindhawkRustFillTest_{}", std::process::id());
+        let (mod_key, _) = hkcu.create_subkey(&path).unwrap();
+        let v1 = schema("- size: 10\n- mode: fast\n- tags: [a, b]\n");
+        let get = |name: &str| -> Option<String> {
+            let key = mod_key.open_subkey("Settings").unwrap();
+            key.get_value::<String, _>(name)
+                .or_else(|_| key.get_value::<u32, _>(name).map(|v| v.to_string()))
+                .ok()
+        };
+
+        // Installed by an old version: Settings holds only the one value the user saved.
+        let (settings, _) = mod_key.create_subkey("Settings").unwrap();
+        settings.set_value("size", &99u32).unwrap();
+        assert_eq!(fill_missing_settings(&mod_key, &v1).unwrap(), 3);
+        assert_eq!(get("size").as_deref(), Some("99"));
+        assert_eq!(get("mode").as_deref(), Some("fast"));
+        assert_eq!(get("tags[1]").as_deref(), Some("b"));
+        assert_eq!(fill_missing_settings(&mod_key, &v1).unwrap(), 0);
+
+        // User empties the array; an update then adds one plain setting and one array.
+        settings.delete_value("tags[0]").unwrap();
+        settings.delete_value("tags[1]").unwrap();
+        let v2 = schema("- size: 10\n- mode: fast\n- tags: [a, b]\n- extra: 1\n- items:\n  - - target: x\n");
+        assert_eq!(fill_missing_settings(&mod_key, &v2).unwrap(), 2);
+        assert_eq!(get("tags[0]"), None);
+        assert_eq!(get("extra").as_deref(), Some("1"));
+        assert_eq!(get("items[0].target").as_deref(), Some("x"));
+
+        // Migrated mod: every plain setting present, no list, empty array stays empty.
+        mod_key.delete_value("SeededArrays").unwrap();
+        assert_eq!(fill_missing_settings(&mod_key, &v2).unwrap(), 0);
+        assert_eq!(get("tags[0]"), None);
+
+        hkcu.delete_subkey_all(&path).unwrap();
+    }
+
+    #[test]
+    fn deploy_replaces_only_older_engine() {
+        let dir = std::env::temp_dir().join(format!("wh_deploy_test_{}", std::process::id()));
+        let (src, dst) = (dir.join("zip"), dir.join("installed"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        let copies = ["windhawk-rust-daemon.exe", "windhawk.dll"].map(|n| (src.join(n), dst.join(n)));
+        let engine = |v: &str| format!("MZ..WINDHAWK_RUST_ENGINE_VERSION={v};..");
+        let put = |dir: &Path, daemon: &str, dll: &str| {
+            std::fs::write(dir.join("windhawk-rust-daemon.exe"), daemon).unwrap();
+            std::fs::write(dir.join("windhawk.dll"), dll).unwrap();
+        };
+        let daemon = || std::fs::read_to_string(dst.join("windhawk-rust-daemon.exe")).unwrap();
+
+        put(&src, "new", &engine("0.3.10"));
+        assert!(!deploy_bundled_files(&copies).unwrap(), "fresh install replaces nothing");
+        assert_eq!(daemon(), "new");
+
+        put(&dst, "old", "MZ no marker");
+        assert!(deploy_bundled_files(&copies).unwrap());
+        assert_eq!(daemon(), "new");
+        assert_eq!(engine_dll_version(&dst.join("windhawk.dll")), Some((0, 3, 10)));
+
+        put(&dst, "installed", &engine("0.3.10"));
+        assert!(!deploy_bundled_files(&copies).unwrap(), "same version");
+        put(&src, "stale", "MZ no marker");
+        assert!(!deploy_bundled_files(&copies).unwrap(), "never downgrade");
+        assert_eq!(daemon(), "installed");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

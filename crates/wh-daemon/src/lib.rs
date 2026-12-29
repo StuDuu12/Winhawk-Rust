@@ -1,3 +1,4 @@
+pub mod app_update;
 pub mod events;
 pub mod injector;
 pub mod migrator;

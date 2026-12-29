@@ -8,6 +8,20 @@ use std::sync::Arc;
 fn main() -> eframe::Result<()> {
     install_crash_logger();
 
+    #[cfg(target_os = "windows")]
+    {
+        use winhawk_rust::self_update;
+        if std::env::args().any(|a| a == "--auto-update") {
+            self_update::run_auto_update();
+            return Ok(());
+        }
+        // Debug builds always run themselves, whatever version is installed.
+        if !cfg!(debug_assertions) && self_update::hand_over_to_installed_version() {
+            return Ok(());
+        }
+        self_update::mark_gui_running();
+    }
+
     let icon = build_app_icon();
 
     let viewport = egui::ViewportBuilder::default()

@@ -22,6 +22,18 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # Installed apps compare the release tag with their own version: a mismatch would make
+      # them offer the same update forever.
+      - name: Check that the tag matches the Cargo version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "winhawk-rust").version')
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"
+            exit 1
+          fi
+
       - name: Install Rust toolchain (Windows GNU)
         uses: dtolnay/rust-toolchain@stable
         with:

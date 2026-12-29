@@ -180,9 +180,10 @@ pub fn find_standalone_clang() -> PathBuf {
     PathBuf::from("clang++")
 }
 
-pub fn bootstrap_standalone_environment() {
+pub fn bootstrap_standalone_environment() -> bool {
     let paths = discover_standalone_paths();
     let _ = load_store(&paths);
+    false
 }
 
 pub fn find_daemon_exe() -> PathBuf {

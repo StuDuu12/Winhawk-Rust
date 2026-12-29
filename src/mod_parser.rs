@@ -1,6 +1,9 @@
-use crate::models::{ModMetadata, ParsedModSource, SettingKind, SettingOption, SettingSchema};
+use crate::models::{
+    ModMetadata, ParsedModSource, SettingKind, SettingOption, SettingSchema, SettingValue,
+};
 use anyhow::{Context, Result};
 use serde_yaml::Value;
+use std::collections::BTreeMap;
 
 /// Parse a `.wh.cpp` source string into metadata, README markdown, and YAML settings schema.
 pub fn parse_mod_source(source: &str) -> ParsedModSource {
@@ -217,11 +220,15 @@ fn classify_setting_kind(val: &Value, options: Vec<SettingOption>) -> SettingKin
             // Check what kind of sequence this is:
             // 1. Sequence of sequences -> ObjectArray (e.g. `controlStyles: [ [ {target: ""}, {styles: [""]} ] ]`)
             if seq[0].is_sequence() {
-                let item_fields = seq[0]
-                    .as_sequence()
+                let default: Vec<Vec<SettingSchema>> = seq
+                    .iter()
+                    .filter_map(|entry| entry.as_sequence())
                     .map(|inner| parse_schema_list(inner))
-                    .unwrap_or_default();
-                return SettingKind::ObjectArray { item_fields };
+                    .collect();
+                return SettingKind::ObjectArray {
+                    item_fields: default.first().cloned().unwrap_or_default(),
+                    default,
+                };
             }
             // 2. Sequence of mappings -> nested Object (e.g. `scrollAnywhereKeys: [ {shift: false}, {ctrl: false} ]`)
             if seq[0].is_mapping() {
@@ -253,6 +260,55 @@ fn yaml_scalar_to_string(v: &Value) -> String {
         Value::Number(n) => n.to_string(),
         Value::String(s) => s.clone(),
         _ => String::new(),
+    }
+}
+
+pub fn join_path(prefix: &str, key: &str) -> String {
+    if prefix.is_empty() {
+        key.to_string()
+    } else {
+        format!("{}.{}", prefix, key)
+    }
+}
+
+/// Flatten the schema defaults into the registry value names Windhawk mods read
+/// (`key`, `parent.child`, `list[0]`, `list[0].child`).
+pub fn populate_defaults(
+    prefix: &str,
+    schema: &[SettingSchema],
+    out: &mut BTreeMap<String, SettingValue>,
+) {
+    for item in schema {
+        let full_key = join_path(prefix, &item.key);
+        match &item.kind {
+            SettingKind::Bool { default } => {
+                out.insert(full_key, SettingValue::Dword(if *default { 1 } else { 0 }));
+            }
+            SettingKind::Int { default } => {
+                out.insert(full_key, SettingValue::Dword(*default as u32));
+            }
+            SettingKind::String { default } | SettingKind::Select { default, .. } => {
+                out.insert(full_key, SettingValue::String(default.clone()));
+            }
+            SettingKind::StringArray { default } => {
+                for (i, s) in default.iter().enumerate() {
+                    out.insert(format!("{}[{}]", full_key, i), SettingValue::String(s.clone()));
+                }
+            }
+            SettingKind::IntArray { default } => {
+                for (i, n) in default.iter().enumerate() {
+                    out.insert(format!("{}[{}]", full_key, i), SettingValue::Dword(*n as u32));
+                }
+            }
+            SettingKind::Object { fields } => {
+                populate_defaults(&full_key, fields, out);
+            }
+            SettingKind::ObjectArray { default, .. } => {
+                for (i, fields) in default.iter().enumerate() {
+                    populate_defaults(&format!("{}[{}]", full_key, i), fields, out);
+                }
+            }
+        }
     }
 }
 
@@ -349,5 +405,21 @@ Hello world!
             parsed.settings_schema[5].kind,
             SettingKind::ObjectArray { .. }
         ));
+
+        let mut defaults = BTreeMap::new();
+        populate_defaults("", &parsed.settings_schema, &mut defaults);
+        let text = |s: &str| SettingValue::String(s.to_string());
+        let expected = BTreeMap::from([
+            ("enabledFlag".to_string(), SettingValue::Dword(1)),
+            ("count".to_string(), SettingValue::Dword(42)),
+            ("mode".to_string(), text("fast")),
+            ("tags[0]".to_string(), text("a")),
+            ("tags[1]".to_string(), text("b")),
+            ("nested.subA".to_string(), SettingValue::Dword(0)),
+            ("nested.subB".to_string(), text("hi")),
+            ("items[0].target".to_string(), text("")),
+            ("items[0].styles[0]".to_string(), text("")),
+        ]);
+        assert_eq!(defaults, expected);
     }
 }

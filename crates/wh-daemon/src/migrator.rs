@@ -73,8 +73,23 @@ pub struct MigrationReport {
     pub warnings: Vec<String>,
 }
 
+/// The compiler runs as administrator or SYSTEM, so it must be where normal users cannot replace it:
+/// our own `Compiler` folder or Program Files. Links are resolved, and `Compiler` may not be one.
+fn is_protected_compiler(exe: &Path, app_data_dir: &Path) -> bool {
+    let Ok(exe) = exe.canonicalize() else {
+        return false;
+    };
+    app_data_dir
+        .canonicalize()
+        .is_ok_and(|dir| exe.starts_with(dir.join("Compiler")))
+        || Path::new(r"C:\Program Files")
+            .canonicalize()
+            .is_ok_and(|dir| exe.starts_with(dir))
+}
+
 /// Detect the best available `clang++.exe`, preferring standalone system `llvm-mingw`
 /// or `C:\ProgramData\WindhawkRust\Compiler\bin\clang++.exe` over original Windhawk's compiler.
+/// Compilers that normal users could replace are ignored; the app installs one into `Compiler`.
 pub fn detect_clang_compiler(
     target_appdata: &Path,
     legacy_install_dir: &Path,
@@ -84,7 +99,7 @@ pub fn detect_clang_compiler(
         .join("Compiler")
         .join("bin")
         .join("clang++.exe");
-    if bundled.exists() {
+    if is_protected_compiler(&bundled, target_appdata) {
         return (Some(bundled), true);
     }
 
@@ -97,11 +112,11 @@ pub fn detect_clang_compiler(
                 if k.trim().eq_ignore_ascii_case("CompilerPath") {
                     let root = PathBuf::from(v.trim());
                     let cand1 = root.join("bin").join("clang++.exe");
-                    if cand1.exists() {
+                    if is_protected_compiler(&cand1, target_appdata) {
                         return (Some(cand1), true);
                     }
                     let cand2 = root.join("clang++.exe");
-                    if cand2.exists() {
+                    if is_protected_compiler(&cand2, target_appdata) {
                         return (Some(cand2), true);
                     }
                 }
@@ -109,12 +124,12 @@ pub fn detect_clang_compiler(
         }
     }
 
-    // 2. System PATH (e.g., winget llvm-mingw) — skip legacy Windhawk path if somehow on PATH
+    // 2. System PATH — skip legacy Windhawk path if somehow on PATH
     let legacy_norm = legacy_install_dir.to_string_lossy().to_ascii_lowercase();
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let candidate = dir.join("clang++.exe");
-            if candidate.exists() {
+            if is_protected_compiler(&candidate, target_appdata) {
                 let c_norm = candidate.to_string_lossy().to_ascii_lowercase();
                 if !c_norm.starts_with(&legacy_norm) {
                     return (Some(candidate), true);
@@ -123,37 +138,9 @@ pub fn detect_clang_compiler(
         }
     }
 
-    // 2b. Scan Windows user WinGet LLVM-MinGW & standard LLVM installs (works under LocalSystem Service!)
-    if let Ok(users) = std::fs::read_dir(r"C:\Users") {
-        for user_entry in users.flatten() {
-            let pkgs = user_entry
-                .path()
-                .join(r"AppData\Local\Microsoft\WinGet\Packages");
-            if let Ok(pkg_dirs) = std::fs::read_dir(&pkgs) {
-                for pkg in pkg_dirs.flatten() {
-                    let pname = pkg.file_name().to_string_lossy().to_ascii_lowercase();
-                    if pname.contains("llvm-mingw") {
-                        if let Ok(sub_dirs) = std::fs::read_dir(pkg.path()) {
-                            for sub in sub_dirs.flatten() {
-                                let cand = sub.path().join("bin").join("clang++.exe");
-                                if cand.exists() {
-                                    return (Some(cand), true);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    for common in [
-        r"C:\Program Files\LLVM\bin\clang++.exe",
-        r"C:\msys64\clang64\bin\clang++.exe",
-    ] {
-        let cand = PathBuf::from(common);
-        if cand.exists() {
-            return (Some(cand), true);
-        }
+    let llvm = PathBuf::from(r"C:\Program Files\LLVM\bin\clang++.exe");
+    if llvm.exists() {
+        return (Some(llvm), true);
     }
 
     // 3. Fallback: legacy Windhawk compiler (not standalone — warn user)
@@ -161,7 +148,7 @@ pub fn detect_clang_compiler(
         .join("Compiler")
         .join("bin")
         .join("clang++.exe");
-    if legacy_clang.exists() {
+    if is_protected_compiler(&legacy_clang, target_appdata) {
         return (Some(legacy_clang), false);
     }
 
@@ -617,12 +604,12 @@ pub fn run_migration(opts: &MigrationOptions) -> Result<MigrationReport> {
 
     if plan.detected_clang.is_none() {
         report.warnings.push(
-            "No clang++.exe found on PATH or in Windhawk. Install llvm-mingw to compile mods standalone."
+            "No clang++.exe found in WindhawkRust\\Compiler or Program Files. Open Windhawk Rust once to install it."
                 .to_string(),
         );
     } else if !plan.clang_is_standalone {
         report.warnings.push(
-            "Only original Windhawk's clang++.exe was found; install system llvm-mingw before uninstalling original Windhawk."
+            "Only original Windhawk's clang++.exe was found; open Windhawk Rust once to install its own before uninstalling original Windhawk."
                 .to_string(),
         );
     }
@@ -889,5 +876,41 @@ mod tests {
             .exists());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compiler_must_be_in_a_protected_folder() {
+        let root = std::env::temp_dir().join(format!("wh_clang_test_{}", std::process::id()));
+        let (base, user) = (root.join("base"), root.join("user"));
+        let exe = |dir: &Path| dir.join("bin").join("clang++.exe");
+        std::fs::create_dir_all(user.join("bin")).unwrap();
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(exe(&user), "x").unwrap();
+        std::fs::write(
+            base.join("windhawk.ini"),
+            format!("[Storage]\r\nCompilerPath={}\r\n", user.display()),
+        )
+        .unwrap();
+
+        // A user-writable compiler named in windhawk.ini is ignored, also through a link or `..`.
+        let missing = root.join("no-legacy");
+        assert_ne!(detect_clang_compiler(&base, &missing).0, Some(exe(&user)));
+        assert!(!is_protected_compiler(&exe(&base.join(r"Compiler\..\..\user")), &base));
+        let link = base.join("Compiler");
+        let linked = std::process::Command::new("cmd.exe")
+            .args(["/c", "mklink", "/J"])
+            .args([&link, &user])
+            .output()
+            .unwrap();
+        assert!(linked.status.success());
+        assert!(exe(&link).exists());
+        assert_ne!(detect_clang_compiler(&base, &missing).0, Some(exe(&link)));
+        std::fs::remove_dir(&link).unwrap();
+
+        std::fs::create_dir_all(link.join("bin")).unwrap();
+        std::fs::write(exe(&link), "x").unwrap();
+        assert_eq!(detect_clang_compiler(&base, &missing), (Some(exe(&link)), true));
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

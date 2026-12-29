@@ -4,6 +4,7 @@ use eframe::egui::{
     StrokeKind, Ui, Vec2,
 };
 use std::collections::BTreeMap;
+use winhawk_rust::mod_parser::{join_path, populate_defaults};
 use winhawk_rust::{SettingKind, SettingSchema, SettingValue};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -362,14 +363,6 @@ pub fn render_settings_editor(
     action
 }
 
-fn join_path(prefix: &str, key: &str) -> String {
-    if prefix.is_empty() {
-        key.to_string()
-    } else {
-        format!("{}.{}", prefix, key)
-    }
-}
-
 fn is_item_modified(
     prefix: &str,
     schema: &SettingSchema,
@@ -406,7 +399,16 @@ fn is_item_modified(
         SettingKind::Object { fields } => fields
             .iter()
             .any(|f| is_item_modified(&full_key, f, values)),
-        SettingKind::ObjectArray { .. } => count_object_array_items(values, &full_key) > 0,
+        SettingKind::ObjectArray { .. } => {
+            let mut defaults = BTreeMap::new();
+            populate_defaults(prefix, std::slice::from_ref(schema), &mut defaults);
+            let array_prefix = format!("{}[", full_key);
+            let mut current = values
+                .iter()
+                .filter(|(k, _)| k.starts_with(&array_prefix))
+                .peekable();
+            current.peek().is_some() && !current.eq(defaults.iter())
+        }
     }
 }
 
@@ -472,7 +474,7 @@ fn schema_matches_filter(
         SettingKind::Object { fields } => fields
             .iter()
             .any(|f| schema_matches_filter(&full_key, f, query, modified_only, values)),
-        SettingKind::ObjectArray { item_fields } => item_fields
+        SettingKind::ObjectArray { item_fields, .. } => item_fields
             .iter()
             .any(|f| item_matches_text(&full_key, f, query)),
         _ => false,
@@ -531,9 +533,12 @@ fn reset_single_field(
         SettingKind::Object { fields } => {
             populate_defaults(full_key, fields, values);
         }
-        SettingKind::ObjectArray { .. } => {
+        SettingKind::ObjectArray { default, .. } => {
             let prefix = format!("{}[", full_key);
             values.retain(|k, _| !k.starts_with(&prefix));
+            for (i, fields) in default.iter().enumerate() {
+                populate_defaults(&format!("{}[{}]", full_key, i), fields, values);
+            }
         }
     }
 }
@@ -981,7 +986,7 @@ fn render_schema_item(
                 });
             }
 
-            SettingKind::ObjectArray { item_fields } => {
+            SettingKind::ObjectArray { item_fields, .. } => {
                 let count = count_object_array_items(values, &full_key);
                 let force_open = (!query.is_empty()).then_some(true);
                 let header_title = format!("{}  ({} entries)", schema.name, count);
@@ -1473,42 +1478,5 @@ fn remove_object_array_item(
     }
     for (k, v) in to_reinsert {
         values.insert(k, v);
-    }
-}
-
-fn populate_defaults(
-    prefix: &str,
-    schema: &[SettingSchema],
-    out: &mut BTreeMap<String, SettingValue>,
-) {
-    for item in schema {
-        let full_key = join_path(prefix, &item.key);
-        match &item.kind {
-            SettingKind::Bool { default } => {
-                out.insert(full_key, SettingValue::Dword(if *default { 1 } else { 0 }));
-            }
-            SettingKind::Int { default } => {
-                out.insert(full_key, SettingValue::Dword(*default as u32));
-            }
-            SettingKind::String { default } | SettingKind::Select { default, .. } => {
-                out.insert(full_key, SettingValue::String(default.clone()));
-            }
-            SettingKind::StringArray { default } => {
-                for (i, s) in default.iter().enumerate() {
-                    out.insert(format!("{}[{}]", full_key, i), SettingValue::String(s.clone()));
-                }
-            }
-            SettingKind::IntArray { default } => {
-                for (i, n) in default.iter().enumerate() {
-                    out.insert(format!("{}[{}]", full_key, i), SettingValue::Dword(*n as u32));
-                }
-            }
-            SettingKind::Object { fields } => {
-                populate_defaults(&full_key, fields, out);
-            }
-            SettingKind::ObjectArray { .. } => {
-                // Default to empty array unless user adds entries
-            }
-        }
     }
 }

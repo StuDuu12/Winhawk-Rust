@@ -2,9 +2,13 @@
 members = [".", "crates/wh-engine", "crates/wh-daemon", "crates/wh-island"]
 resolver = "2"
 
+# Shared with wh-engine: the app compares it to decide whether an installed windhawk.dll is outdated.
+[workspace.package]
+version = "0.3.6"
+
 [package]
 name = "winhawk-rust"
-version = "0.3.6"
+version.workspace = true
 edition = "2021"
 description = "Native Rust desktop client for Windhawk"
 

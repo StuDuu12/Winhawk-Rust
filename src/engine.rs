@@ -1,6 +1,7 @@
 use crate::compiler::resolve_clang_exe;
 use crate::models::{DaemonState, EngineStatus, ProcessInfo, RuntimeMode, WindhawkPaths};
 use crate::windhawk_store::{
+    discover_standalone_paths,
     has_legacy_windhawk, is_elevated, is_standalone_migrated, read_app_settings,
     read_engine_settings, STANDALONE_APP_DATA_DIR,
 };
@@ -362,6 +363,16 @@ pub fn install_and_start_standalone_service(paths: &WindhawkPaths) -> Result<Str
 pub fn stop_standalone_service(paths: &WindhawkPaths) -> Result<String> {
     let _ = run_daemon_command(paths, &["--eject-all"]);
     run_daemon_command(paths, &["--stop-service"])
+}
+
+/// Restart the standalone service so running processes switch to a newly deployed engine.
+pub fn restart_standalone_service_if_running() -> Result<String> {
+    if !query_standalone_service().1 {
+        return Ok("Engine files updated.".to_string());
+    }
+    let paths = discover_standalone_paths();
+    stop_standalone_service(&paths)?;
+    run_daemon_command(&paths, &["--start-service"])
 }
 
 /// Uninstall the standalone `WindhawkRust` Windows Service.

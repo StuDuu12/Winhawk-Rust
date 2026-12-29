@@ -7,7 +7,7 @@ use crate::hooking;
 use crate::storage::{
     append_engine_log, reg_enum_subkeys, reg_read_dword, reg_read_string, ModContext,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{c_void, CStr};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
@@ -41,8 +41,51 @@ use windows_sys::Win32::System::Threading::{
 
 const SYNCHRONIZE: u32 = 0x0010_0000;
 
+/// Read from the DLL file by the app (`engine_dll_version` in `windhawk_store.rs`).
+static ENGINE_VERSION_TAG: &str =
+    concat!("WINDHAWK_RUST_ENGINE_VERSION=", env!("CARGO_PKG_VERSION"), ";");
+
 type FnModInit = unsafe extern "C" fn() -> BOOL;
 type FnModVoid = unsafe extern "C" fn();
+type FnModSettingsChangedEx = unsafe extern "C" fn(*mut BOOL) -> BOOL;
+
+/// The two `Wh_ModSettingsChanged` signatures of the Windhawk mod API.
+#[derive(Clone, Copy)]
+enum SettingsChangedFn {
+    /// `void Wh_ModSettingsChanged()`
+    Plain(FnModVoid),
+    /// `BOOL Wh_ModSettingsChanged(BOOL* bReload)`
+    Ex(FnModSettingsChangedEx),
+}
+
+/// What to do with a mod after its settings callback ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterSettingsChange {
+    Keep,
+    Reload,
+    Unload,
+}
+
+impl SettingsChangedFn {
+    unsafe fn call(self) -> AfterSettingsChange {
+        match self {
+            Self::Plain(cb) => {
+                cb();
+                AfterSettingsChange::Keep
+            }
+            Self::Ex(cb) => {
+                let mut reload: BOOL = FALSE;
+                if cb(&mut reload) == FALSE {
+                    AfterSettingsChange::Unload
+                } else if reload != FALSE {
+                    AfterSettingsChange::Reload
+                } else {
+                    AfterSettingsChange::Keep
+                }
+            }
+        }
+    }
+}
 
 pub const GLOBAL_UNLOAD_EVENT: &str = r"Global\WindhawkRustUnloadEvent";
 pub const LOCAL_UNLOAD_EVENT: &str = r"Local\WindhawkRustUnloadEvent";
@@ -54,7 +97,7 @@ struct ModCallbacks {
     after_init: Option<FnModVoid>,
     before_uninit: Option<FnModVoid>,
     uninit: Option<FnModVoid>,
-    settings_changed: Option<FnModVoid>,
+    settings_changed: Option<SettingsChangedFn>,
 }
 
 pub struct LoadedMod {
@@ -85,6 +128,10 @@ static LOADED_MODS: OnceLock<Mutex<HashMap<String, LoadedMod>>> = OnceLock::new(
 fn worker_handle() -> &'static Mutex<Option<JoinHandle<()>>> {
     WORKER_HANDLE.get_or_init(|| Mutex::new(None))
 }
+
+/// Mods that returned FALSE from `Wh_ModSettingsChanged`, with the DLL name and settings time they
+/// refused. They stay unloaded until either changes or the mod is disabled.
+static REFUSED_MODS: Mutex<BTreeMap<String, (String, u32)>> = Mutex::new(BTreeMap::new());
 
 fn loaded_mods() -> &'static Mutex<HashMap<String, LoadedMod>> {
     LOADED_MODS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -222,14 +269,24 @@ unsafe fn resolve_mod_callbacks(hmod: HMODULE) -> ModCallbacks {
     )
     .map(|p| std::mem::transmute::<*mut c_void, FnModVoid>(p));
 
+    // Same lookup order as original Windhawk: the `BOOL*` overload wins when both exist.
     let settings_changed = resolve_symbol_any(
         hmod,
-        &[
-            CStr::from_bytes_with_nul_unchecked(b"_Z21Wh_ModSettingsChangedv\0"),
-            CStr::from_bytes_with_nul_unchecked(b"Wh_ModSettingsChanged\0"),
-        ],
+        &[CStr::from_bytes_with_nul_unchecked(b"_Z21Wh_ModSettingsChangedPi\0")],
     )
-    .map(|p| std::mem::transmute::<*mut c_void, FnModVoid>(p));
+    .map(|p| {
+        SettingsChangedFn::Ex(std::mem::transmute::<*mut c_void, FnModSettingsChangedEx>(p))
+    })
+    .or_else(|| {
+        resolve_symbol_any(
+            hmod,
+            &[
+                CStr::from_bytes_with_nul_unchecked(b"_Z21Wh_ModSettingsChangedv\0"),
+                CStr::from_bytes_with_nul_unchecked(b"Wh_ModSettingsChanged\0"),
+            ],
+        )
+        .map(|p| SettingsChangedFn::Plain(std::mem::transmute::<*mut c_void, FnModVoid>(p)))
+    });
 
     ModCallbacks {
         init,
@@ -538,8 +595,17 @@ fn reconcile_mods(config: &EngineConfig, exe_name: &str, exe_full_path: &str) {
         }
     }
 
+    if let Ok(mut refused) = REFUSED_MODS.lock() {
+        refused.retain(|id, (dll, time)| {
+            desired
+                .get(id)
+                .is_some_and(|m| m.library_file_name == *dll && m.settings_change_time == *time)
+        });
+        desired.retain(|id, _| !refused.contains_key(id));
+    }
+
     let mut to_unload: Vec<LoadedMod> = Vec::new();
-    let mut to_notify_settings: Vec<(usize, FnModVoid)> = Vec::new();
+    let mut to_notify_settings: Vec<(ConfiguredMod, SettingsChangedFn)> = Vec::new();
     let mut to_load: Vec<ConfiguredMod> = Vec::new();
 
     if let Ok(mut map) = loaded_mods().lock() {
@@ -570,7 +636,7 @@ fn reconcile_mods(config: &EngineConfig, exe_name: &str, exe_full_path: &str) {
                                 ctx.refresh_logging_flags();
                             }
                             if let Some(cb) = cur.callbacks.settings_changed {
-                                to_notify_settings.push((cur.ctx_ptr, cb));
+                                to_notify_settings.push((cfg_mod.clone(), cb));
                             }
                         }
                     }
@@ -590,8 +656,26 @@ fn reconcile_mods(config: &EngineConfig, exe_name: &str, exe_full_path: &str) {
         unsafe { unload_single_mod(loaded) };
     }
 
-    for (_ctx_ptr, cb) in to_notify_settings {
-        unsafe { cb() };
+    for (cfg_mod, cb) in to_notify_settings {
+        let after = unsafe { cb.call() };
+        if after == AfterSettingsChange::Keep {
+            continue;
+        }
+        let removed = loaded_mods()
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&cfg_mod.mod_id));
+        if let Some(loaded) = removed {
+            unsafe { unload_single_mod(loaded) };
+            if after == AfterSettingsChange::Reload {
+                to_load.push(cfg_mod);
+            } else if let Ok(mut refused) = REFUSED_MODS.lock() {
+                refused.insert(
+                    cfg_mod.mod_id,
+                    (cfg_mod.library_file_name, cfg_mod.settings_change_time),
+                );
+            }
+        }
     }
 
     for cfg_mod in to_load {
@@ -762,8 +846,11 @@ pub fn run_engine_worker_blocking() -> bool {
             &config.log_file_path(),
             "engine",
             &format!(
-                "Windhawk Rust engine initialized in '{}' (reg={})",
-                exe_name, config.reg_root.subkey
+                "Windhawk Rust engine initialized in '{}' (reg={}) {}",
+                exe_name,
+                config.reg_root.subkey,
+                // black_box keeps the tag as one contiguous string in the DLL.
+                std::hint::black_box(ENGINE_VERSION_TAG)
             ),
         );
 

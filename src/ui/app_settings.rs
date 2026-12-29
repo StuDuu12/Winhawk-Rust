@@ -212,7 +212,7 @@ pub fn render_app_settings_view(
                 if is_standalone && !status.compiler_ready {
                     if theme::primary_button(ui, "Install Clang++ (llvm-mingw)")
                         .on_hover_text(
-                            "Automatically install standalone llvm-mingw compiler via winget (no original Windhawk needed)",
+                            "Automatically install standalone llvm-mingw compiler from GitHub (no original Windhawk needed)",
                         )
                         .clicked()
                     {
@@ -785,6 +785,19 @@ pub fn render_app_settings_view(
                     .changed()
                 {
                     *origin_dirty = true;
+                }
+                if cfg!(target_os = "windows") && status.paths.mode.is_standalone() {
+                    let mut auto_update = !state.app_settings.disable_app_auto_update;
+                    if ui
+                        .checkbox(
+                            &mut auto_update,
+                            "Automatically install new Windhawk Rust versions while the app is closed",
+                        )
+                        .changed()
+                    {
+                        state.app_settings.disable_app_auto_update = !auto_update;
+                        state.app_dirty = true;
+                    }
                 }
                 if ui
                     .checkbox(&mut state.app_settings.hide_tray_icon, "Hide system tray icon")

@@ -626,7 +626,7 @@ fn compile_and_deploy_official_mod(
 
     let (clang_opt, _) = detect_clang_compiler(&paths.app_data_dir, Path::new(LEGACY_INSTALL_DIR));
     let clang_exe = clang_opt.ok_or_else(|| {
-        anyhow::anyhow!("Standalone clang++.exe not found on PATH or in WindhawkRust\\Compiler")
+        anyhow::anyhow!("clang++.exe not found in WindhawkRust\\Compiler or Program Files; open Windhawk Rust once to install it")
     })?;
 
     if !paths.engine_lib_path.exists() {
