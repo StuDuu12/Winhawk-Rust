@@ -41,7 +41,7 @@ Every push to `main` and every `v*` tag automatically builds native packages via
 | :--- | :--- | :--- |
 | **Windows 11 (x64)** | `WindhawkRust-windows-x64.zip` | `WindhawkRust.exe`, `windhawk-rust-island.exe`, `windhawk-rust-daemon.exe`, `windhawk.dll`, `windhawk.lib` |
 | **macOS (Apple Silicon)** | `WindhawkRust-macos-arm64.dmg` | `Windhawk Rust.app` (with `.icns` icon) + `windhawk-rust-island` |
-| **Ubuntu / Linux (x64)** | `windhawk-rust_0.1.0_amd64.deb` & `.tar.gz` | `/usr/bin/winhawk-rust`, `/usr/bin/windhawk-rust-island`, `.desktop` entry & 512×512 icon |
+| **Ubuntu / Linux (x64)** | `windhawk-rust_<version>_amd64.deb` & `.tar.gz` | `/usr/bin/winhawk-rust`, `/usr/bin/windhawk-rust-island`, `.desktop` entry & 512×512 icon |
 
 ---
 

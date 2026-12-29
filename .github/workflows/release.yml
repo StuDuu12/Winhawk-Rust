@@ -171,9 +171,10 @@ jobs:
           chmod 755 deb/usr/bin/winhawk-rust deb/usr/bin/windhawk-rust-island
           cp assets/icon.png deb/usr/share/icons/hicolor/512x512/apps/windhawk-rust.png
 
-          cat > deb/DEBIAN/control << 'EOF'
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "winhawk-rust").version')
+          cat > deb/DEBIAN/control << EOF
           Package: windhawk-rust
-          Version: 0.1.0
+          Version: $version
           Section: utils
           Priority: optional
           Architecture: amd64
@@ -193,7 +194,7 @@ jobs:
           Categories=Utility;
           EOF
 
-          dpkg-deb --build deb windhawk-rust_0.1.0_amd64.deb
+          dpkg-deb --build deb "windhawk-rust_${version}_amd64.deb"
           mkdir -p dist-linux
           cp target/release/winhawk-rust target/release/windhawk-rust-island assets/icon.png dist-linux/
           tar -czf WindhawkRust-linux-x64.tar.gz -C dist-linux .
@@ -203,7 +204,7 @@ jobs:
         with:
           name: WindhawkRust-linux-x64
           path: |
-            windhawk-rust_0.1.0_amd64.deb
+            windhawk-rust_*_amd64.deb
             WindhawkRust-linux-x64.tar.gz
 
   publish-release:
